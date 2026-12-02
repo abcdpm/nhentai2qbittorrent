@@ -11,6 +11,7 @@ const { SESSION_COOKIE } = require('./auth');
 const { nowIso } = require('./util');
 const { createZipFromDir } = require('./zip');
 const adfilter = require('./adfilter');
+const visuals = require('./visuals');
 const { AdsJobManager, extractImagesFromZip } = require('./adsjobs');
 const { fetchGalleryMeta } = require('./nhentai');
 const { uploadToLanraragi } = require('./downloader');
@@ -319,6 +320,28 @@ function createHandler(ctx) {
 
         if (!pathname.startsWith('/api/')) {
             serveStatic(res, pathname, query);
+            return;
+        }
+
+        // ---- 广告功能能力探测（公开，无需鉴权）----
+        // 用途：部署排障 —— 浏览器直接访问即可判断"服务端进程是否真的更新过"（404=旧进程/旧镜像）
+        if (pathname === '/api/ads/capabilities' && method === 'GET') {
+            sendJson(res, 200, {
+                ok: true,
+                version: VERSION,
+                features: {
+                    library: true,
+                    jobs: true,
+                    scan: true,
+                    rollback: true,
+                    rescan: true,
+                    fetchPreviews: true,
+                    archive: true,
+                    phash: true,
+                    sharp: visuals.available(),
+                    qr: visuals.qrAvailable()
+                }
+            });
             return;
         }
 
@@ -1079,6 +1102,19 @@ function createHandler(ctx) {
             // ---- 日志 ----
             if (pathname === '/api/logs' && method === 'GET') {
                 sendJson(res, 200, { ok: true, logs: logger.since(query.since), latest: logger.seq });
+                return;
+            }
+
+            // 方法不匹配时返回标准 405：避免浏览器直接 GET 到 POST-only 接口时被误判为"接口不存在"
+            const POST_ONLY_PATHS = [
+                '/api/ads/scan',
+                '/api/ads/rollback',
+                '/api/ads/rescan',
+                '/api/ads/fetch-previews',
+                '/api/ads/library/whitelist'
+            ];
+            if (POST_ONLY_PATHS.includes(pathname) && method !== 'POST') {
+                sendJson(res, 405, { ok: false, error: `该接口仅支持 POST（收到 ${method}）` });
                 return;
             }
 

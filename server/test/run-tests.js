@@ -2632,6 +2632,69 @@ test('API：fetch-previews 无 adsScan 时回退图库页码，并自动尝试�
 });
 
 
+test('API：GET 访问 POST-only 接口返回 405（避免"接口不存在"误导排障）', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('m405');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const res = await fetch(base + '/api/ads/fetch-previews', { headers: { 'X-API-Key': created.raw } });
+        const d = await res.json();
+        assert.strictEqual(res.status, 405, JSON.stringify(d));
+        assert.ok(/仅支持 POST/.test(d.error || ''), '错误信息应说明仅支持 POST');
+
+        // 不存在的路径仍是 404
+        const nf = await fetch(base + '/api/ads/not-exist', { headers: { 'X-API-Key': created.raw } });
+        assert.strictEqual(nf.status, 404, '真正不存在的接口仍返回 404');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+test('API：/api/ads/capabilities 公开可访问（部署排障用）并声明能力', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    keys.create('caps');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        // 不带任何 API Key / 会话 —— 排障时浏览器直接访问就能判断进程是否更新
+        const res = await fetch(base + '/api/ads/capabilities');
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(typeof d.version, 'string');
+        assert.ok(d.features && d.features.library, '应声明图库能力');
+        assert.ok(d.features.fetchPreviews, '应声明 fetch-previews 能力（前端依赖它判断后端是否旧版）');
+        assert.ok(d.features.rescan, '应声明 rescan 能力');
+        assert.strictEqual(typeof d.features.sharp, 'boolean', '应暴露 sharp 是否可用');
+        assert.strictEqual(typeof d.features.qr, 'boolean', '应暴露二维码检出是否可用');
+
+        // 其它 /api/* 仍需鉴权
+        const guarded = await fetch(base + '/api/ads/library');
+        assert.strictEqual(guarded.status, 401, '图库接口仍需鉴权');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
 /**************************************************************************
  * 运行器
  *************************************************************************/

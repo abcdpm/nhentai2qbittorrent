@@ -523,6 +523,23 @@
             const hint = $('#ads-lib-hint');
             if (hint) hint.textContent = '';
 
+            // 能力探测：后端若是旧版（缺 fetch-previews/rescan），直接给出明确提示而不是让按钮去撞 404
+            let caps = null;
+            try { caps = await api('/api/ads/capabilities'); } catch (e) { caps = null; }
+            const btnRescan = $('#btn-ads-rescan');
+            const canFetch = !!(caps && caps.features && (caps.features.fetchPreviews || caps.features.rescan));
+            if (btnRescan) {
+                btnRescan.disabled = !canFetch;
+                btnRescan.title = canFetch
+                    ? '按任务记录的广告页码，从 nhentai 重新抓取那几页作为预览图'
+                    : '服务端版本过旧（缺少预览回填接口），请重启或重建容器后再试';
+            }
+            if (!caps) {
+                if (hint) hint.textContent = '⚠ 服务端缺少 /api/ads/capabilities（旧版本）：预览回填不可用，请重启或重建容器后刷新页面';
+            } else if (!canFetch) {
+                if (hint) hint.textContent = `⚠ 服务端 ${caps.version || '旧版本'} 缺少 ads/fetch-previews 接口，预览回填不可用，请更新并重启容器`;
+            }
+
             if (!items.length) {
                 grid.innerHTML = `<div class="muted small" style="line-height:1.9;">
                     还没有收集到广告图。<br>
@@ -560,8 +577,8 @@
                     img.alt = '无预览图';
                 }
             }));
-            if (missing && hint) {
-                hint.textContent = `⚠ ${missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从已下载的 zip 重新提取`;
+            if (missing && hint && canFetch) {
+                hint.textContent = `⚠ ${missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从 nhentai 重新抓取`;
             }
         } catch (e) {
             toast('加载广告图库失败：' + esc(e.message), 'err');
