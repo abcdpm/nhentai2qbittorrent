@@ -91,6 +91,7 @@ location /nhentai/ {
   - 已适配 **Windows/Linux 双平台限制**：非法字符/控制符/保留设备名（CON、NUL…）/结尾点空格自动清洗；超长时按 UTF-8 字节**截掉标题最后面的文字**（整体 ≤180 字节，保留末端 `[id]` 标记）
 - **自动打包 ZIP**：完整性校验通过后自动压缩为 `本子名 [本子id].zip`（条目按页码排序，可直接导入 LANraragi）；默认删除原图片文件夹（可设置保留）
 - **LANraragi 联动**：压缩成功后自动上传（标题 + `source:nhentai.net/g/{gid}` 标签 + SHA1 校验）；可选**上传成功后自动删除本地 zip**（默认关闭，仅在上传成功后删除，上传失败保留压缩包）
+- **广告页自动识别与移除（默认开启）**：只扫末尾窗口（带 `extraneous ads` 标签 8 页起 / 无标签 4 页起，窗口被广告占满时 +2 页动态扩展）；尺寸按「宽/高分别取众数 + 维度门控」判定（正文尺寸本身随机时会自动禁用该维度，避免整本误删）+ 跨本 sha1 指纹库 + 连片先验；移除的页移入 `<本子>/_ads/` 保留 14 天，任务卡片可「↩ 回滚广告」（恢复→重压缩→删除 LRR 旧版并重传）；模式 `auto`/`detect`/`off` 可选
 - **Web 管理界面**：深色现代 UI、实时进度、设置面板、API 密钥管理、运行日志
 
 ### API 速览（均需 `X-API-Key`）
@@ -105,6 +106,13 @@ curl -X POST http://127.0.0.1:8787/api/tasks \
 GET    /api/tasks?status=&gid=        GET  /api/stats        GET  /api/logs?since=
 GET    /api/tasks/:id                 POST /api/tasks/:id/retry|cancel    DELETE /api/tasks/:id
 POST   /api/queue/pause|resume|retry-failed
+POST   /api/ads/scan                  # 广告页重扫（dry-run 预览）
+POST   /api/ads/jobs?name=x.zip       # 上传本地 zip 做广告清理（body 为 zip 二进制）
+GET    /api/ads/jobs/:id              # 任务详情（含窗口内每页得分）
+POST   /api/ads/jobs/:id/apply        # 按勾选生成干净 zip
+GET    /api/ads/jobs/:id/download     # 下载干净 zip（?which=out|in）
+GET    /api/ads/library               # 广告图指纹库（含命中 gid）
+POST   /api/ads/rollback              # 回滚广告移除（恢复/重压缩/LRR 删旧+重传）
 GET/PUT /api/settings                 GET/POST /api/keys     DELETE /api/keys/:id
 ```
 
@@ -127,6 +135,14 @@ GET/PUT /api/settings                 GET/POST /api/keys     DELETE /api/keys/:i
 ### Web 控制台（镜像 5.0.5）
 - **LANraragi 插件升级到 3.2：元数据改走官方 v2 API，不再依赖 Cookie**——实测 `GET /api/v2/galleries/{id}` 不带 `cf_clearance` 也返回 200（JSON 内含 title/tags/media_id/num_pages），而 HTML 页面 `/g/{id}/`、`/search` 已被 Cloudflare 托管挑战接管（无效 cookie 直接 403「Just a moment...」）；新链路 `[id] → v2 详情 →（限流/失败）→ v2 搜索 → HTML DOM（3.1 的 CF 诊断）`。**实测频率上限**：单本详情 **20 次/分钟/IP**（第 21 次即 429，`x-ratelimit-limit: 20`、`retry-after: 60`；带 API Key 45 次），搜索 10 次/分钟（Key 20 次）；插件内置 Redis 全局节流（跨 worker 共享配额；没配 Key 3.2s / 配了 Key 自动放宽到 1.5s）+ 429 按 `retry-after` 等待（默认最多 90s，熬过 nhentai 的 60s 窗口；等不起且无 `cf_clearance` 时直接报可操作错误而不白跑 HTML），并支持 `NHENTAI_API_KEY`/`NHENTAI_API_MIN_INTERVAL`/`NHENTAI_API_DISABLE`/`NHENTAI_BASE_URL`
 - **LANraragi 上传加上节流（避免批量任务快速连传把 LRR 打爆）**——所有上传改为走一条**全局串行闸门 + 最小间隔**：同一时刻只上传一个 zip，且相邻两次上传的开始时间距上一次**结束**至少 `lrrUploadIntervalMs`（设置 → LANraragi →「上传间隔（毫秒）」，默认 **3000ms**，`0`=不限速；也可用环境变量 `NH_LRR_UPLOAD_INTERVAL_MS`）；被节流时日志打印「节流：等待 Ns（上传间隔 3000ms）」；顺带修复「保存设置」时数字项**留空会被存成 0** 的问题（现在留空=保留原值）
+- **新增：汉化组广告页自动识别与移除（默认开启）**——只扫末尾窗口（带 `extraneous ads` 标签 8 页起、无标签 4 页起；窗口被广告占满时每次 +2 页动态扩展，上限 20 页）；判定用「**宽/高分别取众数 + 维度门控**」的尺寸偏离（实测必须分维度门控：正文高度随机时若不禁用该维度会整本误删）＋跨本 **sha1 指纹库**命中（覆盖非末尾广告）＋连片先验（末尾连续块才删）；**实测三本真值样例全部命中且 0 误报**（末 6 页 / 末 7 页 / 末 4 页）。被移除页移入 `<本子>/_ads/`（默认保留 **14 天**，`adFilterAdBackupDays`），压缩前移除、zip 条目数基线自动校正；任务卡片显示「🧹 已移除 N 页广告」并提供「↩ 回滚广告」（恢复文件 → 重新压缩 → 删除 LANraragi 旧版本并重传，该本自动加入白名单）；设置 → 广告页清理可选 `auto`/`detect`（仅标记）/`off`；附带离线 CLI `node server/scripts/ads-detect.js <目录> --expect 24-29`，`npm test` 新增 9 个用例（含**脱敏尺寸档案** regression，测试不依赖任何真实图片/`temp/`）
+- **广告功能 M3：感知哈希 + 二维码检出（实测二维码在广告页零误报）**——新增 `src/visuals.js`：**dHash**（64-bit 感知哈希，抗重压缩/缩放/转格式）+ **jsQR 二维码检出**，两者都是可选依赖（`sharp` / `jsqr`），未安装时自动降级回「尺寸 + sha1」。**实测你的三本样例**：正文页二维码 **0 误报**（702269 的 1–23 页、424700/698200 的正文全为 false），广告页命中 702269 **6/6**、424700 6/7、698200 2/4 —— 与尺寸信号互补（尺寸召回高、二维码精确），因此 `adFilterUseQR` / `adFilterUsePhash` 默认开启（无依赖时自动关闭）；指纹库新增 `phash` 段（汉明距离 ≤ `adFilterPhashMaxDist`(8) 命中，≤4 合并计数）。任务卡片新增「🔄 重下」= 回滚并整本重新下载（`/api/ads/rollback` 的 `redownload` 动作：删任务记录 → 重新入队）。CLI 新增 `--no-qr`；**实测耗时**：含二维码+感知哈希约 **0.7–1.0s/本**（仅扫末尾 8 页，且在后置收尾 worker 里执行，不阻塞下载）。`npm test` 增至 **59** 个用例
+- **广告功能 M4：修复「压缩后删文件夹导致广告页备份丢失」的关键缺陷**——默认配置（`keepFolderAfterZip=false`，压缩后删除原图片文件夹）会连 `<本子>/_ads/` 一起删掉，**回滚将无数据可恢复**；现在压缩成功后、删文件夹前会先把 `_ads/` 归档到 `data/ads/archive/<gid>/`（同样 14 天 TTL，janitor 每小时巡检清理，`_ads` 与 archive 两处都会清）。回滚接口同步升级为「目录已删也能救」：先按需从 `本子.zip` 解包重建目录，再从归档恢复广告页 → 重新压缩 →（可选）删除 LANraragi 旧版本并重传。`npm test` 增至 **64** 例（新增归档往返、archive TTL、API 从归档回滚、图库从归档取预览图、白名单移除 5 个用例）；顺带修复「`_ads` 归档后广告图库缩略图 404」——图库预览现在会同时查 `_ads/` 与 `data/ads/archive/<gid>/`。另：回滚会把本子加入白名单（今后不再自动处理），现在可用 `POST /api/ads/library/whitelist {gid, remove:true}` 撤销
+
+
+- **广告功能 M2：收尾不阻塞下载 + `extraneous ads` 标签先验 + 两个新标签页**——① 下载完成即返回、进入 `finalizing` 状态交给**后置收尾 worker**（单并发串行：广告清理 → 压缩 → 清理文件夹 → 上传 LRR），压缩/上传再慢也不耽误下一本下载；服务重启时自动把卡在 `finalizing` 的任务重新入队续跑；② 服务端现在会解析 nhentai 的 **`extraneous ads` 标签**（HTML 字面量 + v2 `tags[]`），带标签的本子走更宽松档位（窗口 8 起、阈值 0.8），无标签走保守档（窗口 4 起、阈值 0.9）；③ 新增「🧹 广告清理」标签页：上传本地 zip（bare body，无需 multipart）→ 预览窗口内每页缩略图/得分/勾选 → 生成干净包下载，任务缓存 **7 天**（`adFilterJobDays`，janitor 每小时回收）；④ 新增「🖼️ 广告图库」标签页：展示已收集的广告图指纹、命中次数、**用到它的本子 gid**（点击跳 nhentai），并可一键「🚫 屏蔽此图」（今后不自动删，用于纠正误判）；⑤ `npm test` 增至 **56** 个用例（新增收尾 worker 串行/非阻塞、本地上传全流程）
+
+
 
 - **修复：子路径部署下 OIDC 重定向丢前缀 / 被 nginx proxy_redirect 误伤**——回调成功/失败的跳转原先为根相对地址 `Location: /`（子路径部署会跳出 `/nhentai` 落到 404），常见"用 proxy_redirect 打补丁"的做法又会把跳转 IdP 的 `https://host/authentik/...` 误改成 `https://host/nhentai/authentik/...`，导致**SSO 登录后退出再登录转一圈回到登录页**；现服务端跳转一律由 `oidcRedirectUri` 推导应用基址、自带正确前缀（`https://host/nhentai/`），**升级后请删除 nginx 里为修此问题添加的 `proxy_redirect` 规则**
 - **登录页不再暴露备用登录入口**：`?login=local` 提示从登录页与设置页移除（页面不展示，仅管理员通过文档知晓）；**打开首页自动跳转 SSO 登录**——已登录用户直接进控制台不受影响；主动退出后显示登录门与 SSO 按钮但不自动跳回（避免静默 SSO 立刻登回）；OIDC 失败自动落回备用登录入口，不会循环跳转
