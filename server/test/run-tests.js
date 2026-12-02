@@ -1706,6 +1706,9 @@ test('Web 界面与静态资源可访问（无需密钥）', async () => {
         assert.ok(html.includes('nHentai 下载服务'));
         assert.ok(html.includes('href="style.css') && html.includes('src="app.js') && html.includes('href="favicon.svg"'),
             '静态资源应使用相对路径（支持 /nhentai 子路径反代）');
+        assert.ok(!html.includes('__ASSET_VER__'), 'HTML 里的资源版本占位符必须被服务端替换');
+        assert.ok(/app\.js\?v=[\w.\-]+/.test(html), 'app.js 必须带版本戳（否则升级后浏览器仍用旧缓存、与 index.html 版本错配）');
+        assert.ok(/style\.css\?v=[\w.\-]+/.test(html), 'style.css 必须带版本戳');
         assert.ok(!html.includes('login=local'), '页面不得暴露备用登录入口（?login=local）');
         const css = await fetch(base + '/style.css');
         assert.strictEqual(css.status, 200);
@@ -2574,6 +2577,57 @@ test('尺寸解析鲁棒性：大 EXIF 的 JPEG 回退读取、AVIF/BMP 也能�
         }
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+
+test('API：fetch-previews 无 adsScan 时回退图库页码，并自动尝试多个后缀', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads7');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        // 旧任务：没有 adsScan、meta 里也没有 extMap（后缀只能回退尝试）
+        env.store.add({
+            id: 'fp2', gid: '123001', title: 't', folder: 't [123001]', status: 'completed',
+            pages: [], meta: { mediaId: '900001', numPages: 3 },
+            createdAt: new Date().toISOString()
+        });
+        // 图库里记录了这个本子的广告页（gid:page）
+        const lib = new adfilter.AdLibrary(env.tmp);
+        lib.addHit('sha-fake-2', '123001', 2);
+        lib.addHit('sha-fake-3', '123001', 3);
+        lib.save();
+
+        // 让 .jpg 在全部节点都 404，逼它回退到 .webp
+        mock.plan('cdn1|2.jpg', '404');
+        mock.plan('cdn2|2.jpg', '404');
+        mock.plan('cdn1|3.jpg', '404');
+        mock.plan('cdn2|3.jpg', '404');
+
+        const res = await fetch(base + '/api/ads/fetch-previews', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '123001' })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.fetched, 2, '页码应回退到图库记录并成功抓取 2 页');
+        assert.deepStrictEqual(d.pages, [2, 3]);
+
+        const files = fs.readdirSync(adfilter.archiveDir(env.tmp, '123001')).sort();
+        assert.deepStrictEqual(files, ['2.webp', '3.webp'], 'jpg 404 后应自动回退到 webp 后缀');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
     }
 });
 

@@ -879,14 +879,19 @@
                 let ok = 0;
                 let failed = 0;
                 let collected = 0;
+                const reasons = [];
                 for (const gid of gids) {
                     if (hint) hint.textContent = `正在回填广告预览… ${ok + failed + 1}/${gids.length}（gid ${gid}）`;
                     let got = 0;
+                    let reason = '';
                     // ① 首选：按任务记录的广告页码直接从 nhentai 重抓（zip 里没有广告页）
                     try {
                         const r = await api('/api/ads/fetch-previews', { method: 'POST', body: { gid } });
                         got += r.fetched || 0;
-                    } catch (err) { /* 回退 */ }
+                        if (!got && Array.isArray(r.reasons) && r.reasons.length) reason = r.reasons[0];
+                    } catch (err) {
+                        reason = err.message;
+                    }
                     // ② 回退：从已下载 zip 重扫（探测型任务/未删广告时有效）
                     if (!got) {
                         try {
@@ -896,9 +901,13 @@
                     }
                     collected += got;
                     if (got) ok++;
-                    else failed++;
+                    else {
+                        failed++;
+                        if (reason) reasons.push(`${gid}: ${reason}`);
+                    }
                 }
-                if (hint) hint.textContent = `✓ 重扫完成：${ok} 本成功 / ${failed} 本无图，新增 ${collected} 条预览`;
+                const tail = reasons.length ? `；首条失败原因 → ${reasons[0]}` : '';
+                if (hint) hint.textContent = `✓ 重扫完成：${ok} 本成功 / ${failed} 本失败，新增 ${collected} 条预览${tail}`;
                 toast(`重扫完成：新增 ${collected} 条预览（${failed} 本无图）`, collected ? 'ok' : 'err');
                 loadAdsLibrary();
             } catch (e) {

@@ -12,6 +12,7 @@ const { nowIso } = require('./util');
 const { createZipFromDir } = require('./zip');
 const adfilter = require('./adfilter');
 const { AdsJobManager, extractImagesFromZip } = require('./adsjobs');
+const { fetchGalleryMeta } = require('./nhentai');
 const { uploadToLanraragi } = require('./downloader');
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = {
@@ -116,22 +117,50 @@ function extractApiKey(req, query) {
     return null;
 }
 
-function serveStatic(res, pathname) {
+/**
+ * 静态资源服务（带缓存治理）：
+ *   - HTML：把 __ASSET_VER__ 替换为构建版本号，并强制 no-cache —— 版本升级后立刻拿到新引用
+ *   - JS/CSS/SVG：带版本戳（?v=）时允许 immutable 长缓存；否则仍用 no-cache
+ * 目的：避免"index.html 已是新版、app.js 还是旧缓存"的版本错配（会导致切换标签页抛错、页面不加载数据）。
+ */
+const ASSET_VER = VERSION;
+
+function sendHtml(res, html) {
+    const body = String(html).replace(/__ASSET_VER__/g, encodeURIComponent(ASSET_VER));
+    res.writeHead(200, {
+        'Content-Type': MIME['.html'],
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-cache, must-revalidate'
+    });
+    res.end(body);
+}
+
+function serveStatic(res, pathname, query) {
     const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const file = path.normalize(path.join(PUBLIC_DIR, rel));
     if (!file.startsWith(PUBLIC_DIR)) {
         res.writeHead(403); res.end('Forbidden'); return;
     }
+    const ext = path.extname(file).toLowerCase();
+    const versioned = !!(query && query.v);
+
     fs.readFile(file, (err, data) => {
         if (err) {
+            // 未知路径回退到首页（SPA），同样做版本替换
             fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (err2, html) => {
                 if (err2) { res.writeHead(404); res.end('Not Found'); return; }
-                res.writeHead(200, { 'Content-Type': MIME['.html'] });
-                res.end(html);
+                sendHtml(res, html);
             });
             return;
         }
-        res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' });
+        if (ext === '.html') { sendHtml(res, data); return; }
+
+        res.writeHead(200, {
+            'Content-Type': MIME[ext] || 'application/octet-stream',
+            'Content-Length': data.length,
+            // 带 ?v=版本戳的资源可长期缓存（版本升级 URL 会变）；无版本戳则每次校验
+            'Cache-Control': versioned ? 'public, max-age=31536000, immutable' : 'no-cache, must-revalidate'
+        });
         res.end(data);
     });
 }
@@ -289,7 +318,7 @@ function createHandler(ctx) {
         }
 
         if (!pathname.startsWith('/api/')) {
-            serveStatic(res, pathname);
+            serveStatic(res, pathname, query);
             return;
         }
 
@@ -570,16 +599,43 @@ function createHandler(ctx) {
                 // 优先挑"有广告页记录"的那个任务（同一 gid 可能存在多条历史任务）
                 const task = all.find(t => t.adsScan && (t.adsScan.candidate || []).length) || all[0];
                 if (!task) { sendJson(res, 404, { ok: false, error: '任务不存在' }); return; }
+                const dataDir = path.dirname(config.file);
 
-                const pages = (task.adsScan && (task.adsScan.candidate || task.adsScan.removed)) || [];
-                const mediaId = task.meta && task.meta.mediaId;
+                // 页码来源：① 任务记录的广告页 ② 退回到图库记录里的 gid:page（旧任务没有 adsScan 时也能救）
+                let pages = (task.adsScan && (task.adsScan.candidate || task.adsScan.removed)) || [];
                 if (!pages.length) {
-                    sendJson(res, 400, { ok: false, error: '该任务没有广告页记录（旧版本任务），只能重新下载该本子' });
+                    const libAll = new adfilter.AdLibrary(dataDir);
+                    const set = new Set();
+                    for (const rec of Object.values(libAll.data.sha1 || {})) {
+                        for (const key of Array.isArray(rec.pages) ? rec.pages : []) {
+                            const parts = String(key).split(':');
+                            if (parts.length === 2 && String(parts[0]) === String(task.gid)) {
+                                const pn = Number(parts[1]);
+                                if (Number.isFinite(pn) && pn > 0) set.add(pn);
+                            }
+                        }
+                    }
+                    pages = [...set].sort((a, b) => a - b);
+                }
+                // media_id 来源：任务 meta → 退回调用源站接口补一次（服务端 v2 API 可用）
+                let mediaId = task.meta && task.meta.mediaId;
+                if (!mediaId) {
+                    try {
+                        const meta = await fetchGalleryMeta(task.gid, config, logger);
+                        if (meta && meta.mediaId) {
+                            mediaId = meta.mediaId;
+                            task.meta = Object.assign({}, task.meta || {}, meta);
+                            store.persist();
+                        }
+                    } catch (e) { /* ignore */ }
+                }
+
+                if (!pages.length) {
+                    sendJson(res, 400, { ok: false, error: '该本子没有广告页记录（图库里也没有页码），只能重新下载' });
                     return;
                 }
-                if (!mediaId) { sendJson(res, 400, { ok: false, error: '缺少 media_id，无法构造图片地址' }); return; }
+                if (!mediaId) { sendJson(res, 400, { ok: false, error: '缺少 media_id 且无法补取，无法构造图片地址' }); return; }
 
-                const dataDir = path.dirname(config.file);
                 const archDir = adfilter.archiveDir(dataDir, task.gid);
                 try { fs.mkdirSync(archDir, { recursive: true }); } catch (e) { /* ignore */ }
                 const extMap = task.meta.extMap || [];
@@ -588,33 +644,58 @@ function createHandler(ctx) {
                 const lib = new adfilter.AdLibrary(dataDir);
                 const fetched = [];
                 const failed = [];
+                const reasons = [];
 
-                for (const n of pages.slice(0, 12)) {
-                    const ext = extMap[n - 1] || 'jpg';
-                    let buf = null;
-                    for (const host of hosts) {
-                        try {
-                            const r = await fetch(`${String(host).replace(/\/+$/, '')}/galleries/${mediaId}/${n}.${ext}`, {
-                                headers: { 'User-Agent': config.get('userAgent') || 'nh-download-server' },
-                                signal: AbortSignal.timeout(20000)
-                            });
-                            if (r.status === 200) {
-                                buf = Buffer.from(await r.arrayBuffer());
-                                break;
-                            }
-                        } catch (e) { /* 换下一个 CDN */ }
+                for (const n of pages.slice(0, 16)) {
+                    // 后缀：先用 extMap 记录的，再回退 jpg/webp/png/gif（源站后缀表与实际文件偶尔不一致）
+                    const exts = [];
+                    const mapped = extMap[n - 1];
+                    if (mapped) exts.push(mapped);
+                    for (const e of ['jpg', 'webp', 'png', 'gif']) {
+                        if (!exts.includes(e)) exts.push(e);
                     }
-                    if (!buf || buf.length < 128) { failed.push(n); continue; }
+
+                    let buf = null;
+                    let usedExt = exts[0] || 'jpg';
+                    let lastErr = '';
+                    for (const ext of exts) {
+                        if (buf) break;
+                        for (const host of hosts) {
+                            try {
+                                const r = await fetch(`${String(host).replace(/\/+$/, '')}/galleries/${mediaId}/${n}.${ext}`, {
+                                    headers: { 'User-Agent': config.get('userAgent') || 'nh-download-server' },
+                                    signal: AbortSignal.timeout(20000)
+                                });
+                                if (r.status === 200) {
+                                    buf = Buffer.from(await r.arrayBuffer());
+                                    usedExt = ext;
+                                    break;
+                                }
+                                lastErr = `HTTP ${r.status} (.${ext})`;
+                            } catch (e) {
+                                lastErr = `${e.message} (.${ext})`;
+                            }
+                        }
+                    }
+
+                    if (!buf || buf.length < 128) {
+                        failed.push(n);
+                        reasons.push(`p${n}: ${lastErr || '内容过小'}`);
+                        continue;
+                    }
                     try {
-                        const file = path.join(archDir, `${n}.${ext}`);
+                        const file = path.join(archDir, `${n}.${usedExt}`);
                         fs.writeFileSync(file, buf);
                         lib.addPending(adfilter.sha1File(file), task.gid, n);
                         fetched.push(n);
-                    } catch (e) { failed.push(n); }
+                    } catch (e) {
+                        failed.push(n);
+                        reasons.push(`p${n}: 写入失败 ${e.message}`);
+                    }
                 }
                 if (fetched.length) lib.save();
-                if (logger) logger.info(`[gid:${task.gid}] 广告预览回填: 成功 ${fetched.length} 页，失败 ${failed.length} 页`);
-                sendJson(res, 200, { ok: true, fetched: fetched.length, pages: fetched, failed });
+                if (logger) logger.info(`[gid:${task.gid}] 广告预览回填: 成功 ${fetched.length} 页，失败 ${failed.length} 页${reasons.length ? '（' + reasons.slice(0, 3).join('；') + '）' : ''}`);
+                sendJson(res, 200, { ok: true, fetched: fetched.length, pages: fetched, failed, reasons });
                 return;
             }
 
