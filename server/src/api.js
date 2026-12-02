@@ -559,6 +559,65 @@ function createHandler(ctx) {
                 return;
             }
 
+            // ---- 广告图库：从 nhentai 重新抓取被删掉的广告页（补齐预览图/指纹）----
+            // 说明：本子 zip 是"删广告后"才压缩的，所以从 zip 重扫永远找不到广告页；
+            //      这里按 task.adsScan 记录的页码 + media_id 直接从 CDN 重新下载那几页。
+            if (pathname === '/api/ads/fetch-previews' && method === 'POST') {
+                const body = await readBody(req).catch(() => ({}));
+                const all = body.taskId
+                    ? [store.get(String(body.taskId))].filter(Boolean)
+                    : store.findByGid(String(body.gid || ''));
+                // 优先挑"有广告页记录"的那个任务（同一 gid 可能存在多条历史任务）
+                const task = all.find(t => t.adsScan && (t.adsScan.candidate || []).length) || all[0];
+                if (!task) { sendJson(res, 404, { ok: false, error: '任务不存在' }); return; }
+
+                const pages = (task.adsScan && (task.adsScan.candidate || task.adsScan.removed)) || [];
+                const mediaId = task.meta && task.meta.mediaId;
+                if (!pages.length) {
+                    sendJson(res, 400, { ok: false, error: '该任务没有广告页记录（旧版本任务），只能重新下载该本子' });
+                    return;
+                }
+                if (!mediaId) { sendJson(res, 400, { ok: false, error: '缺少 media_id，无法构造图片地址' }); return; }
+
+                const dataDir = path.dirname(config.file);
+                const archDir = adfilter.archiveDir(dataDir, task.gid);
+                try { fs.mkdirSync(archDir, { recursive: true }); } catch (e) { /* ignore */ }
+                const extMap = task.meta.extMap || [];
+                const hosts = (config.get('cdnBaseUrls') || ['https://i.nhentai.net'])
+                    .filter(h => /^https?:\/\//i.test(String(h))).slice(0, 3);
+                const lib = new adfilter.AdLibrary(dataDir);
+                const fetched = [];
+                const failed = [];
+
+                for (const n of pages.slice(0, 12)) {
+                    const ext = extMap[n - 1] || 'jpg';
+                    let buf = null;
+                    for (const host of hosts) {
+                        try {
+                            const r = await fetch(`${String(host).replace(/\/+$/, '')}/galleries/${mediaId}/${n}.${ext}`, {
+                                headers: { 'User-Agent': config.get('userAgent') || 'nh-download-server' },
+                                signal: AbortSignal.timeout(20000)
+                            });
+                            if (r.status === 200) {
+                                buf = Buffer.from(await r.arrayBuffer());
+                                break;
+                            }
+                        } catch (e) { /* 换下一个 CDN */ }
+                    }
+                    if (!buf || buf.length < 128) { failed.push(n); continue; }
+                    try {
+                        const file = path.join(archDir, `${n}.${ext}`);
+                        fs.writeFileSync(file, buf);
+                        lib.addPending(adfilter.sha1File(file), task.gid, n);
+                        fetched.push(n);
+                    } catch (e) { failed.push(n); }
+                }
+                if (fetched.length) lib.save();
+                if (logger) logger.info(`[gid:${task.gid}] 广告预览回填: 成功 ${fetched.length} 页，失败 ${failed.length} 页`);
+                sendJson(res, 200, { ok: true, fetched: fetched.length, pages: fetched, failed });
+                return;
+            }
+
             // ---- 广告清理任务：上传本地 zip（bare body）→ 扫描预览 ----
             if (pathname === '/api/ads/jobs' && method === 'POST') {
                 const name = String(query.name || 'upload.zip');

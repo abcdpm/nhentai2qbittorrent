@@ -1799,15 +1799,21 @@ function buildAdSample(dir, spec) {
     return files.map((f, i) => adfilter.probePage(dir, f, i + 1));
 }
 
-test('广告页识别：脱敏尺寸档案回归（三份真实样例的尺寸序列）', () => {
+test('广告页识别：脱敏尺寸档案回归（四份真实样例的尺寸序列）', () => {
     const fixturePath = path.join(__dirname, 'fixtures', 'ads', 'size-profiles.json');
     const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
-    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 3, '脱敏档案应至少含 3 份尺寸序列');
+    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 4, '脱敏档案应至少含 4 份尺寸序列');
     for (const prof of fixture.profiles) {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-prof-'));
         try {
             const pages = buildAdSample(dir, prof.pages);
             assert.strictEqual(pages.length, prof.n, `${prof.id}: 应生成 ${prof.n} 页`);
+            // qrPages：这些页在真实本子里带二维码（尺寸与正文一致，只能靠二维码信号命中）
+            if (Array.isArray(prof.qrPages)) {
+                for (const p of pages) {
+                    if (prof.qrPages.includes(p.n)) p.qr = true;
+                }
+            }
             const r = adfilter.scanPages({ gid: prof.id, pages, opts: { mode: 'detect', hasAdsTag: true } });
             assert.deepStrictEqual(r.removed, prof.expectRemove,
                 `${prof.id}: 应精确移除 ${prof.expectRemove.join(',')}，实际 ${r.removed.join(',') || '无'}`);
@@ -2461,6 +2467,48 @@ test('API：/api/ads/rescan 可从已下载 zip 重新提取广告页并补齐�
         assert.strictEqual(lib.summary().pendingCount, 2, '应记为疑似指纹');
         const archDir = adfilter.archiveDir(env.tmp, '902');
         assert.strictEqual(fs.readdirSync(archDir).length, 2, '归档里应有 2 张预览图');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
+test('API：/api/ads/fetch-previews 按广告页码从 CDN 重抓预览图（zip 里没有广告页）', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads6');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        env.store.add({
+            id: 'fp1', gid: '123001', title: 'book', folder: 'book [123001]', status: 'completed',
+            pages: [], meta: { mediaId: '900001', numPages: 3, extMap: ['jpg', 'png', 'webp'], hasAdsTag: true },
+            adsScan: { mode: 'auto', verdict: 'ads', candidate: [2, 3], removed: [2, 3] },
+            createdAt: new Date().toISOString()
+        });
+
+        const res = await fetch(base + '/api/ads/fetch-previews', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '123001' })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.fetched, 2, '应重抓 2 页（按 extMap 使用 png/webp 后缀）');
+        assert.deepStrictEqual(d.pages, [2, 3]);
+
+        const archDir = adfilter.archiveDir(env.tmp, '123001');
+        assert.strictEqual(fs.readdirSync(archDir).length, 2, '归档里应有 2 张预览图');
+        const lib = new adfilter.AdLibrary(env.tmp);
+        assert.strictEqual(lib.summary().pendingCount, 2, '应收录为疑似指纹');
     } finally {
         server.close();
         await env.queue.stop();

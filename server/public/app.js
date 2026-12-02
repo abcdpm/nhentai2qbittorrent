@@ -880,14 +880,23 @@
                 let failed = 0;
                 let collected = 0;
                 for (const gid of gids) {
-                    if (hint) hint.textContent = `正在从 zip 重新提取… ${ok + failed + 1}/${gids.length}（gid ${gid}）`;
+                    if (hint) hint.textContent = `正在回填广告预览… ${ok + failed + 1}/${gids.length}（gid ${gid}）`;
+                    let got = 0;
+                    // ① 首选：按任务记录的广告页码直接从 nhentai 重抓（zip 里没有广告页）
                     try {
-                        const r = await api('/api/ads/rescan', { method: 'POST', body: { gid } });
-                        collected += r.collected || 0;
-                        ok++;
-                    } catch (err) {
-                        failed++;
+                        const r = await api('/api/ads/fetch-previews', { method: 'POST', body: { gid } });
+                        got += r.fetched || 0;
+                    } catch (err) { /* 回退 */ }
+                    // ② 回退：从已下载 zip 重扫（探测型任务/未删广告时有效）
+                    if (!got) {
+                        try {
+                            const r2 = await api('/api/ads/rescan', { method: 'POST', body: { gid } });
+                            got += r2.collected || 0;
+                        } catch (err2) { /* 无法恢复 */ }
                     }
+                    collected += got;
+                    if (got) ok++;
+                    else failed++;
                 }
                 if (hint) hint.textContent = `✓ 重扫完成：${ok} 本成功 / ${failed} 本无图，新增 ${collected} 条预览`;
                 toast(`重扫完成：新增 ${collected} 条预览（${failed} 本无图）`, collected ? 'ok' : 'err');
