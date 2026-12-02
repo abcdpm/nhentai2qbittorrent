@@ -193,6 +193,7 @@ function makeEnv(mock, tmpName) {
     config.data.requestIntervalMs = 0;
     config.data.galleryIntervalMs = 0;
     config.data.lrrUploadIntervalMs = 0;   // 测试默认不等待上传间隔（专项用例会显式设置）
+    config.data.nhApiMinIntervalMs = 1;     // 测试环境几乎不节流（正式默认：匿名 3.2s / 带 Key 1.5s）
     config.data.pageConcurrency = 2;
     config.data.timeoutMs = 1200;
     config.data.maxAttempts = 3;
@@ -599,9 +600,9 @@ test('任务自带 meta（脚本随推送附带）→ 零元数据请求，纯 C
     }
 });
 
-test('元数据 HTML 失败时回退 API 模板（显式配置时），并携带 Cookie / API Key', async () => {
+test('元数据 API 优先（携带 API Key），失败后才回退详情页 HTML（携带 Cookie）', async () => {
     const mock = await createMockSite(GALLERY_1);
-    mock.plan('html|123001', '403');          // 详情页持续 403 → 回退 API
+    mock.plan('api|123001', '403');            // API 持续 403 → 回退 HTML 兜底
     const env = makeEnv(mock);
     env.config.data.nhCookie = 'cf_clearance=abc123';
     env.config.data.nhApiKey = 'k-123';
@@ -613,27 +614,28 @@ test('元数据 HTML 失败时回退 API 模板（显式配置时），并携带
             return t && ['completed', 'completed_with_errors', 'failed'].includes(t.status) ? t : null;
         }, 20000, '任务完成');
 
-        assert.strictEqual(task.status, 'completed', '应经 API 备用源完成, got: ' + task.status + ' err=' + task.error);
+        assert.strictEqual(task.status, 'completed', '应经 HTML 兜底完成, got: ' + task.status + ' err=' + task.error);
         const dir = path.join(env.config.get('downloadDir'), '[作者A] 测试本子标题 [123001]');
         assert.deepStrictEqual(filesOf(dir), ['1.jpg', '2.png', '3.webp']);
 
-        const htmlHit = mock.state.metaHits.find(h => h.kind === 'html' && h.id === '123001');
-        assert.ok(htmlHit, '应先尝试详情页 HTML（原逻辑）');
-        assert.strictEqual(htmlHit.cookie, 'cf_clearance=abc123', 'HTML 请求应携带 Cookie');
         const apiHit = mock.state.metaHits.find(h => h.kind === 'api' && h.id === '123001');
-        assert.ok(apiHit, 'HTML 失败后应回退 API 模板');
+        assert.ok(apiHit, '应先尝试 API（HTML 详情页已被 Cloudflare 挑战）');
         assert.strictEqual(apiHit.auth, 'Key k-123', 'API 请求应携带 Authorization: Key <nhApiKey>');
+
+        const htmlHit = mock.state.metaHits.find(h => h.kind === 'html' && h.id === '123001');
+        assert.ok(htmlHit, 'API 失败后应回退详情页 HTML');
+        assert.strictEqual(htmlHit.cookie, 'cf_clearance=abc123', 'HTML 请求应携带 Cookie');
     } finally {
         await env.queue.stop();
         mock.close();
     }
 });
 
-test('apiUrlTemplate 留空（默认）时绝不请求官方 API', async () => {
+test('nhApiDisabled=true 时完全不用 API（仅 HTML），失败信息可读', async () => {
     const mock = await createMockSite(GALLERY_1);
-    mock.plan('html|123001', '403');          // HTML 也失败
+    mock.plan('html|123001', '403');          // HTML 也失败（模拟 CF 拦截）
     const env = makeEnv(mock);
-    env.config.data.apiUrlTemplate = '';      // 默认禁用官方 API
+    env.config.data.nhApiDisabled = true;     // 显式关闭 API
     try {
         const { added } = env.queue.enqueue([{ gid: '123001', title: '[作者A] 测试本子标题' }]);
         env.queue.start();
@@ -643,8 +645,8 @@ test('apiUrlTemplate 留空（默认）时绝不请求官方 API', async () => {
         }, 20000, '任务完成');
 
         assert.strictEqual(task.status, 'failed');
-        assert.ok(/重新推送|已禁用/.test(task.error || ''), '错误应提示重新推送/说明 API 已禁用');
-        assert.ok(!mock.state.metaHits.some(h => h.kind === 'api'), '默认不得请求官方 API');
+        assert.ok(/已禁用/.test(task.error || ''), '错误应说明 API 已被显式禁用');
+        assert.ok(!mock.state.metaHits.some(h => h.kind === 'api'), 'nhApiDisabled=true 时不得请求 API');
     } finally {
         await env.queue.stop();
         mock.close();

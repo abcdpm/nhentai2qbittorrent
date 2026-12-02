@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>nHentai 下载服务</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
-<link rel="stylesheet" href="style.css?v=5.0.6">
+<link rel="stylesheet" href="style.css?v=__ASSET_VER__">
 </head>
 <body>
 
@@ -216,8 +216,9 @@
                     <h3>高级（源站适配，一般无需修改）</h3>
                     <div class="form-grid">
                         <label class="field span2"><span>本子页面 URL 模板（{gid} 占位，HTML 备用源）</span><input type="text" id="set-metaUrlTemplate"></label>
-                        <label class="field span2"><span>官方 API 模板（{gid} 占位；留空=禁用，推荐保持禁用——官方 API 限流严重，推送时脚本已附带元数据）</span><input type="text" id="set-apiUrlTemplate" placeholder="留空=禁用"></label>
-                        <label class="field span2"><span>浏览器 Cookie（油猴脚本自动同步；也可手动粘贴）</span><input type="text" id="set-nhCookie" placeholder="可选"></label>
+                        <label class="field span2"><span>v2 API 模板（{gid} 占位；<b>留空=自动使用官方 v2 API</b>，推荐留空）</span><input type="text" id="set-apiUrlTemplate" placeholder="留空=自动使用官方 v2 API"></label>
+                        <label class="field span2"><span>nhentai API Key（可选；填入后 v2 额度 <b>45 次/分钟</b>，匿名 20 次/分钟）</span><input type="text" id="set-nhApiKey" placeholder="nhentai.net → Settings → API Keys"></label>
+                        <label class="field span2"><span>浏览器 Cookie（仅 HTML 兜底时使用；v2 API 不需要）</span><input type="text" id="set-nhCookie" placeholder="可选"></label>
                         <label class="field check"><input type="checkbox" id="set-preferCoverHost"><span>优先使用封面所在 CDN 节点</span></label>
                         <label class="field span2"><span>CDN 节点列表（每行一个）</span><textarea id="set-cdnBaseUrls" rows="6" spellcheck="false"></textarea></label>
                         <div class="field span-all">
@@ -339,6 +340,6 @@
         </div>
     </div>
 </div>
-<script src="app.js?v=5.0.6"></script>
+<script src="app.js?v=__ASSET_VER__"></script>
 </body>
 </html>

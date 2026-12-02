@@ -588,7 +588,7 @@
     /* ---------- 设置 ---------- */
     const SETTINGS_FIELDS = ['downloadDir', 'requestIntervalMs', 'galleryIntervalMs', 'pageConcurrency',
         'timeoutMs', 'maxAttempts', 'retryDelayMs', 'repairRounds', 'webpQuality',
-        'metaUrlTemplate', 'apiUrlTemplate', 'nhCookie', 'userAgent', 'lrrUrl', 'lrrApiKey', 'lrrCategory',
+        'metaUrlTemplate', 'apiUrlTemplate', 'nhApiKey', 'nhCookie', 'userAgent', 'lrrUrl', 'lrrApiKey', 'lrrCategory',
         'lrrUploadIntervalMs', 'adFilterMode', 'adFilterAdBackupDays',
         'oidcIssuer', 'oidcClientId', 'oidcClientSecret', 'oidcScopes', 'oidcRedirectUri', 'sessionTtlDays'];
 

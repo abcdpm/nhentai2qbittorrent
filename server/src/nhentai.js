@@ -189,14 +189,88 @@ async function fetchMetaFromApi(gid, config, logger) {
     return meta;
 }
 
+/** 官方 v2 API 默认模板：详情页 HTML 已被 Cloudflare 托管挑战，v2 是唯一稳定来源 */
+const V2_GALLERIES_TEMPLATE = 'https://nhentai.net/api/v2/galleries/{gid}';
+let V2_LAST_CALL = 0;
+
+/** v2 API 节流：匿名 20 次/分钟 → 3.2s；带 API Key 45 次/分钟 → 1.5s（可用 nhApiMinIntervalMs 覆盖） */
+async function v2Throttle(config) {
+    const raw = Number(config.get('nhApiMinIntervalMs'));
+    const withKey = !!String(config.get('nhApiKey') || '').trim();
+    const gap = Number.isFinite(raw) && raw > 0 ? raw : (withKey ? 1500 : 3200);
+    const wait = V2_LAST_CALL + gap - Date.now();
+    if (wait > 0) await sleep(wait);
+    V2_LAST_CALL = Date.now();
+}
+
+/** 源1（首选）：官方 v2 API / 自定义 API 模板（支持 nhApiKey，带节流与 429 退避） */
+async function fetchMetaFromV2(gid, config, logger, template) {
+    const url = String(template || V2_GALLERIES_TEMPLATE).replace('{gid}', encodeURIComponent(gid));
+    await v2Throttle(config);
+
+    const apiKey = String(config.get('nhApiKey') || '').trim();
+    const headers = browserHeaders(config, true);
+    if (!apiKey) delete headers['Authorization'];
+
+    let res;
+    try {
+        res = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
+    } catch (e) {
+        throw new Error(`请求失败: ${e.message}`);
+    }
+    if (res.status === 429) {
+        const ra = parseRetryAfter(res) || 60;
+        if (logger) logger.warn(`v2 API 限流（${url}），retry-after=${ra}s`);
+        throw new RateLimitError(ra);
+    }
+    if (res.status === 403) {
+        const err = new Error('403 被拦截（Cloudflare/反爬）');
+        err.status = 403;
+        throw err;
+    }
+    if (res.status === 404) {
+        const err = new Error('404 不存在');
+        err.status = 404;
+        throw err;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    let json;
+    try { json = await res.json(); } catch (e) { throw new Error('v2 响应不是 JSON'); }
+    const meta = parseGalleryApi(json, gid);
+    if (!meta || !meta.mediaId || !meta.numPages) throw new Error('v2 响应缺少 media_id / num_pages');
+    if (logger) {
+        const src = /nhentai\.net/i.test(url) ? '官方 v2 API' : '自定义 API';
+        logger.info(`元数据来源: ${src}${apiKey ? '（API Key）' : '（匿名 20 次/分钟）'} → media_id=${meta.mediaId}, ${meta.numPages} 页`);
+    }
+    return meta;
+}
+
 /**
- * 抓取并解析本子元数据（原逻辑优先）：
- *   1) 详情页 HTML（media_id / "Pages: N" / 后缀表直接从页面拿）
- *   2) 仅当配置了 apiUrlTemplate 才尝试 JSON API（默认禁用——官方 API 限流严重）
+ * 抓取并解析本子元数据：
+ *   1) **v2 API 优先**（官方 JSON 接口，支持 nhApiKey；HTML 详情页已被 Cloudflare 托管挑战，必然 403）
+ *   2) HTML 详情页兜底（仅在 v2 不可用且配置了有效 Cookie 时才有意义）
  * 建议方式：油猴脚本推送时直接附带 meta，服务端即可纯 CDN 下载，零元数据请求。
  */
 async function fetchGalleryMeta(gid, config, logger) {
     const errors = [];
+
+    const apiDisabled = config.get('nhApiDisabled') === true;
+    if (!apiDisabled) {
+        const tpl = String(config.get('apiUrlTemplate') || '').trim() || V2_GALLERIES_TEMPLATE;
+        try {
+            return await fetchMetaFromV2(gid, config, logger, tpl);
+        } catch (e) {
+            // 严重限流且没有 Cookie：HTML 也必然被挑战，直接抛出更清晰
+            if (e instanceof RateLimitError && e.retryAfterSec > 20 && !String(config.get('nhCookie') || '').trim()) {
+                throw e;
+            }
+            errors.push(`API: ${e.message}`);
+            if (logger) logger.warn(`本子 ${gid} API 元数据获取失败(${e.message})`);
+        }
+    } else {
+        errors.push('API: 已禁用（nhApiDisabled=true）');
+    }
 
     try {
         return await fetchMetaFromHtml(gid, config, logger);
@@ -204,17 +278,6 @@ async function fetchGalleryMeta(gid, config, logger) {
         if (e instanceof RateLimitError && e.retryAfterSec > 20) throw e;
         errors.push(`详情页: ${e.message}`);
         if (logger) logger.warn(`本子 ${gid} 详情页元数据获取失败(${e.message})`);
-    }
-
-    const apiUrl = String(config.get('apiUrlTemplate') || '').trim();
-    if (apiUrl) {
-        try {
-            return await fetchMetaFromApi(gid, config, logger);
-        } catch (e) {
-            errors.push(`API: ${e.message}`);
-        }
-    } else {
-        errors.push('API: 已禁用（apiUrlTemplate 为空，避免官方 API 限流）');
     }
 
     const err = new Error(`元数据获取失败：${errors.join('；')}（建议从 nHentai 页面重新推送本子，脚本会自动附带元数据）`);

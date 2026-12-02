@@ -51,7 +51,9 @@ const DEFAULTS = {
     // 源站适配（高级项，一般无需修改；测试/镜像时可覆盖）
     metaUrlTemplate: 'https://nhentai.net/g/{gid}/',
     apiUrlTemplate: '',         // 留空=不使用官方 API（限流严重，不推荐）；如需可填 https://nhentai.net/api/v2/galleries/{gid}
-    nhApiKey: '',               // nhentai API Key（可选，仅 apiUrlTemplate 启用时使用）
+    nhApiKey: '',               // nhentai API Key（可选；v2 API 带 Key 45 次/分钟，匿名 20 次/分钟）
+    nhApiMinIntervalMs: 0,      // v2 API 节流间隔（0=自动：匿名 3.2s / 带 Key 1.5s；>0 显式覆盖）
+    nhApiDisabled: false,       // true=完全不用 API，仅用 HTML（需要有效 cf_clearance）
     nhCookie: '',               // 浏览器 Cookie（油猴脚本会自动同步；HTML 源使用）
     preferCoverHost: true,      // 优先用封面所在 CDN 节点
     // 登录（Web 控制台）：OIDC 为主要登录入口，账号密码为备用登录
