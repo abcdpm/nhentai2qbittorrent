@@ -2695,6 +2695,48 @@ test('API：/api/ads/capabilities 公开可访问（部署排障用）并声明�
 });
 
 
+test('fetch-previews：任务记录已被删除（只剩图库页码）时仍能回填预览', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads8');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        // 关键：store 里**没有**该 gid 的任务（模拟用户点过「清空已下载」）
+        assert.strictEqual(env.store.findByGid('123001').length, 0, '前置条件：任务记录应为空');
+
+        // 图库里仍有该本的广告页记录
+        const lib = new adfilter.AdLibrary(env.tmp);
+        lib.addHit('sha-x-2', '123001', 2);
+        lib.addHit('sha-x-3', '123001', 3);
+        lib.save();
+
+        const res = await fetch(base + '/api/ads/fetch-previews', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '123001' })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.fetched, 2, '页码来自图库、media_id 从源站补取，应成功抓取 2 页');
+        assert.deepStrictEqual(d.pages, [2, 3]);
+
+        const files = fs.readdirSync(adfilter.archiveDir(env.tmp, '123001')).sort();
+        assert.strictEqual(files.length, 2, '归档里应有 2 张预览图');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
 /**************************************************************************
  * 运行器
  *************************************************************************/

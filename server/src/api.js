@@ -616,12 +616,17 @@ function createHandler(ctx) {
             //      这里按 task.adsScan 记录的页码 + media_id 直接从 CDN 重新下载那几页。
             if (pathname === '/api/ads/fetch-previews' && method === 'POST') {
                 const body = await readBody(req).catch(() => ({}));
+                const bodyGid = String(body.gid || '').trim();
                 const all = body.taskId
                     ? [store.get(String(body.taskId))].filter(Boolean)
-                    : store.findByGid(String(body.gid || ''));
+                    : (bodyGid ? store.findByGid(bodyGid) : []);
                 // 优先挑"有广告页记录"的那个任务（同一 gid 可能存在多条历史任务）
-                const task = all.find(t => t.adsScan && (t.adsScan.candidate || []).length) || all[0];
-                if (!task) { sendJson(res, 404, { ok: false, error: '任务不存在' }); return; }
+                const found = all.find(t => t.adsScan && (t.adsScan.candidate || []).length) || all[0] || null;
+                const gid = bodyGid || (found ? String(found.gid) : '');
+                if (!gid) { sendJson(res, 400, { ok: false, error: '缺少 gid' }); return; }
+                // 任务记录可能已被「清空已下载」删除：此时仍可用最小 task 继续 ——
+                // 页码来自图库记录的 gid:page，media_id 从源站 v2 接口补取
+                const task = found || { id: null, gid, title: gid, meta: {} };
                 const dataDir = path.dirname(config.file);
 
                 // 页码来源：① 任务记录的广告页 ② 退回到图库记录里的 gid:page（旧任务没有 adsScan 时也能救）
@@ -648,7 +653,7 @@ function createHandler(ctx) {
                         if (meta && meta.mediaId) {
                             mediaId = meta.mediaId;
                             task.meta = Object.assign({}, task.meta || {}, meta);
-                            store.persist();
+                            if (found) { found.meta = task.meta; store.persist(); }
                         }
                     } catch (e) { /* ignore */ }
                 }
