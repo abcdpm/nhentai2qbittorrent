@@ -220,6 +220,38 @@ code {
 .field input:focus, .field textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(237, 37, 83, .16); }
 .field.check { flex-direction: row; align-items: flex-start; gap: 9px; font-size: 12.5px; color: var(--text); line-height: 1.6; }
 .field.check input { margin-top: 3px; accent-color: var(--accent); }
+
+/* 下拉框：与 .field input 完全一致的外观 + 深色主题自定义箭头（原生箭头在暗色下几乎不可见） */
+.field select {
+    width: 100%; padding: 9px 12px; background: var(--bg-soft); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; outline: none; font-size: 13px; font-family: inherit;
+    margin-top: auto; cursor: pointer; appearance: none; -webkit-appearance: none;
+    background-image:
+        linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+        linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+    padding-right: 34px;
+}
+.field select:hover { border-color: #3d4454; }
+.field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(237, 37, 83, .16); }
+.field select option { background: var(--panel-2); color: var(--text); }
+
+/* 文件选择：按钮部分套用 .btn 的外观，避免浏览器原生灰按钮破坏主题 */
+input[type="file"] { color: var(--muted); font-size: 12.5px; max-width: 100%; }
+input[type="file"]::file-selector-button {
+    margin-right: 10px; padding: 8px 14px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--panel-2); color: var(--text); font-size: 13px; font-weight: 600;
+    font-family: inherit; cursor: pointer; transition: all .18s ease;
+}
+input[type="file"]::file-selector-button:hover {
+    border-color: #3d4454; background: #272c38; transform: translateY(-1px);
+}
+/* 放在行内工具条里时不要被 .key-create input 的输入框样式覆盖 */
+.key-create input[type="file"] {
+    flex: 0 1 auto; padding: 0; background: transparent; border: none; border-radius: 0;
+}
 .form-actions { display: flex; align-items: center; gap: 12px; }
 
 .key-create { display: flex; gap: 10px; margin: 14px 0; }
@@ -324,11 +356,19 @@ code {
 /* ---------- 广告清理 / 广告图库 ---------- */
 .ads-grid { display: grid; gap: 10px; margin-top: 10px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
 .ads-job-list { display: grid; gap: 6px; margin-top: 10px; }
-.ads-item { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 10px; background: rgba(255, 255, 255, .02); }
-.ads-item.is-ad { border-color: #d98f2b; box-shadow: inset 0 0 0 1px rgba(217, 143, 43, .25); }
-.ads-thumb { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 8px; background: rgba(255, 255, 255, .04); }
-.ads-meta { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 12px; }
-.ads-check { display: flex; align-items: center; gap: 6px; font-size: 12px; }
-.tag-ad { color: #d98f2b; font-weight: 600; }
+.ads-item {
+    display: flex; flex-direction: column; gap: 6px; padding: 9px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius);
+    transition: border-color .2s ease;
+}
+.ads-item:hover { border-color: #3a4152; }
+.ads-item.is-ad { border-color: rgba(245, 185, 66, .55); box-shadow: inset 0 0 0 1px rgba(245, 185, 66, .18); }
+.ads-thumb { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 8px; background: var(--bg-soft); }
+.ads-meta { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.ads-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+.ads-check input { accent-color: var(--accent); }
+.tag-ad { color: var(--yellow); font-weight: 600; }
 .ads-job-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
 .ads-job-row:last-child { border-bottom: none; }
+.ads-job-row .task-title { font-size: 13.5px; }
+.ads-item .btn { width: 100%; }

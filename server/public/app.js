@@ -466,14 +466,14 @@
                 <div class="ads-grid" id="ads-page-grid"></div>`;
             const grid = $('#ads-page-grid');
             grid.innerHTML = pages.map(p => `
-                <label class="ads-item ${p.selected ? 'is-ad' : ''}">
+                <div class="ads-item ${p.selected ? 'is-ad' : ''}">
                     <img class="ads-thumb" data-page="${p.n}" alt="p${p.n}">
                     <div class="ads-meta">
                         <span>p${p.n} · ${p.w}×${p.h}</span>
                         <span class="${p.score >= 0.8 ? 'tag-ad' : 'muted'}">${Number(p.score).toFixed(2)}</span>
                     </div>
                     <label class="ads-check"><input type="checkbox" data-page="${p.n}" ${p.selected || known.has(p.n) ? 'checked' : ''}> 移除</label>
-                </label>`).join('') || '<div class="muted small">窗口内无可疑页（该本子可能没有广告）</div>';
+                </div>`).join('') || '<div class="muted small">窗口内无可疑页（该本子可能没有广告）</div>';
 
             for (const img of $$('#ads-page-grid .ads-thumb')) {
                 authedBlobUrl(`api/ads/jobs/${job.id}/page/${img.dataset.page}`)
@@ -481,14 +481,17 @@
                     .catch(() => { /* 单张失败忽略 */ });
             }
 
-            $('#btn-ads-apply').onclick = async () => {
+            $('#btn-ads-apply').onclick = async (ev) => {
+                const btn = ev.currentTarget;
                 const chosen = $$('#ads-page-grid input[type=checkbox]').filter(c => c.checked).map(c => Number(c.dataset.page));
+                btn.disabled = true;
                 try {
                     await api(`/api/ads/jobs/${job.id}/apply`, { method: 'POST', body: { pages: chosen } });
                     toast(`已生成干净包（移除 ${chosen.length} 页）`, 'ok');
                     openAdsJob(job.id);
                     loadAdsJobs();
                 } catch (e) {
+                    btn.disabled = false;
                     toast('生成失败：' + esc(e.message), 'err');
                 }
             };
@@ -819,7 +822,9 @@
             const input = $('#ads-file');
             const file = input.files && input.files[0];
             if (!file) { toast('请先选择 zip 文件', 'err'); return; }
+            const btn = $('#btn-ads-upload');
             const st = $('#ads-job-status');
+            btn.disabled = true;
             st.textContent = `正在上传并识别：${file.name}（${formatBytes(file.size)}）…`;
             try {
                 const d = await apiUploadZip(file);
@@ -829,6 +834,8 @@
             } catch (e) {
                 st.textContent = '';
                 toast('上传失败：' + esc(e.message), 'err');
+            } finally {
+                btn.disabled = false;
             }
         });
         $('#btn-ads-jobs-refresh').addEventListener('click', loadAdsJobs);
