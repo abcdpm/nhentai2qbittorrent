@@ -2419,6 +2419,56 @@ test('detect 模式：收录疑似指纹（pending）并复制到归档供广告
 });
 
 
+test('API：/api/ads/rescan 可从已下载 zip 重新提取广告页并补齐图库预览', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads5');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const folder = 'book [902]';
+    try {
+        const dl = env.config.get('downloadDir');
+        const dir = path.join(dl, folder);
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 2; i++) spec.push([820, 1160]);
+        buildAdSample(dir, spec);
+        createZipFromDir(dir, path.join(dl, `${folder}.zip`));
+        fs.rmSync(dir, { recursive: true, force: true });     // 模拟目录已删、只剩 zip
+
+        env.store.add({
+            id: 'rs2', gid: '902', title: 'book', folder, status: 'completed',
+            pages: [], createdAt: new Date().toISOString()
+        });
+
+        const res = await fetch(base + '/api/ads/rescan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '902' })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.deepStrictEqual(d.candidate, [11, 12], '应重新识别出末尾 2 页广告');
+        assert.strictEqual(d.collected, 2, '应收录 2 条指纹');
+
+        const lib = new adfilter.AdLibrary(env.tmp);
+        assert.strictEqual(lib.summary().pendingCount, 2, '应记为疑似指纹');
+        const archDir = adfilter.archiveDir(env.tmp, '902');
+        assert.strictEqual(fs.readdirSync(archDir).length, 2, '归档里应有 2 张预览图');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
 /**************************************************************************
  * 运行器
  *************************************************************************/

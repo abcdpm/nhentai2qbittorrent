@@ -116,9 +116,13 @@
             <div class="card">
                 <div class="card-head-row">
                     <h3>广告图库（跨本复用的汉化组广告图）</h3>
-                    <button id="btn-ads-lib-refresh" class="btn">🔄 刷新</button>
+                    <div class="inline-row">
+                        <button id="btn-ads-rescan" class="btn" title="从已下载的 zip 重新提取广告页，补齐缺失的预览图与指纹">🔄 补全预览图</button>
+                        <button id="btn-ads-lib-refresh" class="btn">🔄 刷新</button>
+                    </div>
                 </div>
                 <div class="muted small" id="ads-lib-summary"></div>
+                <div class="muted small" id="ads-lib-hint"></div>
                 <div class="ads-grid" id="ads-lib-grid"></div>
             </div>
         </section>

@@ -514,12 +514,15 @@
         try {
             const d = await api('/api/ads/library');
             const lib = d.library || {};
+            const items = d.items || [];
             $('#ads-lib-summary').textContent =
                 `已确认 ${lib.fingerprintCount || 0} 条 · 疑似 ${lib.pendingCount || 0} 条`
                 + ` · 感知哈希 ${lib.phashCount || 0} 条 · 误判屏蔽 ${lib.blocklistCount || 0} 条`
-                + ` · 本子白名单 ${lib.whitelistCount || 0} 个`;
+                + ` · 本子白名单 ${lib.whitelistCount || 0} 个 · 列表 ${items.length} 项`;
             const grid = $('#ads-lib-grid');
-            const items = d.items || [];
+            const hint = $('#ads-lib-hint');
+            if (hint) hint.textContent = '';
+
             if (!items.length) {
                 grid.innerHTML = `<div class="muted small" style="line-height:1.9;">
                     还没有收集到广告图。<br>
@@ -529,21 +532,36 @@
                 </div>`;
                 return;
             }
-            grid.innerHTML = items.map(it => `
+
+            grid.innerHTML = items.map(it => {
+                const gids = (it.gids || []).slice(0, 8);
+                const pages = (it.pages || []).slice(-8).map(x => String(x).split(':')[1]);
+                return `
                 <div class="ads-item ${it.pending ? 'is-pending' : ''}">
-                    <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="${esc(String(it.sha1).slice(0, 8))}">
+                    <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="无预览图">
                     <div class="ads-meta">
                         <span><code>${esc(String(it.sha1).slice(0, 10))}…</code></span>
                         <span class="${it.pending ? 'tag-pending' : 'tag-ad'}">${it.pending ? '疑似' : '已确认 ' + it.hits}</span>
                     </div>
-                    <div class="muted small">本子：${(it.gids || []).slice(0, 6).map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
+                    <div class="muted small">本子：${gids.map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
+                    <div class="muted small">页码：${pages.join(', ') || '—'}</div>
                     <button class="btn small ghost" data-block="${esc(it.sha1)}">🚫 屏蔽此图（今后不自动删）</button>
-                </div>`).join('');
+                </div>`;
+            }).join('');
 
-            for (const img of $$('#ads-lib-grid .ads-thumb')) {
-                authedBlobUrl(`api/ads/library/${img.dataset.sha1}/preview`)
-                    .then(url => { img.src = url; })
-                    .catch(() => { img.alt = '本地已过期'; });
+            // 异步加载缩略图；缺失时给出明确占位与提示（历史本子可能没有备份图）
+            let missing = 0;
+            await Promise.all($$('#ads-lib-grid .ads-thumb').map(async (img) => {
+                try {
+                    img.src = await authedBlobUrl(`api/ads/library/${img.dataset.sha1}/preview`);
+                } catch (err) {
+                    missing++;
+                    img.classList.add('ads-thumb-missing');
+                    img.alt = '无预览图';
+                }
+            }));
+            if (missing && hint) {
+                hint.textContent = `⚠ ${missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从已下载的 zip 重新提取`;
             }
         } catch (e) {
             toast('加载广告图库失败：' + esc(e.message), 'err');
@@ -848,6 +866,38 @@
         });
         $('#btn-ads-jobs-refresh').addEventListener('click', loadAdsJobs);
         $('#btn-ads-lib-refresh').addEventListener('click', loadAdsLibrary);
+
+        // 广告图库：从已下载的 zip 重新提取广告页，补齐历史缺失的预览图/指纹
+        $('#btn-ads-rescan').addEventListener('click', async () => {
+            const btn = $('#btn-ads-rescan');
+            const hint = $('#ads-lib-hint');
+            btn.disabled = true;
+            try {
+                const d = await api('/api/ads/library');
+                const gids = [...new Set((d.items || []).flatMap(it => it.gids || []))].slice(0, 20);
+                if (!gids.length) { toast('没有需要补全的本子', 'err'); return; }
+                let ok = 0;
+                let failed = 0;
+                let collected = 0;
+                for (const gid of gids) {
+                    if (hint) hint.textContent = `正在从 zip 重新提取… ${ok + failed + 1}/${gids.length}（gid ${gid}）`;
+                    try {
+                        const r = await api('/api/ads/rescan', { method: 'POST', body: { gid } });
+                        collected += r.collected || 0;
+                        ok++;
+                    } catch (err) {
+                        failed++;
+                    }
+                }
+                if (hint) hint.textContent = `✓ 重扫完成：${ok} 本成功 / ${failed} 本无图，新增 ${collected} 条预览`;
+                toast(`重扫完成：新增 ${collected} 条预览（${failed} 本无图）`, collected ? 'ok' : 'err');
+                loadAdsLibrary();
+            } catch (e) {
+                toast('补全失败：' + esc(e.message), 'err');
+            } finally {
+                btn.disabled = false;
+            }
+        });
 
         $('#ads-job-list').addEventListener('click', async (e) => {
             const btn = e.target.closest('button[data-ads]');

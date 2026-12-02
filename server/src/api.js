@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const tls = require('tls');
 const net = require('net');
@@ -510,6 +511,52 @@ function createHandler(ctx) {
                     sendFile(res, file);
                     return;
                 }
+            }
+
+            // ---- 广告图库：从已下载的 zip 重新提取广告页（补齐历史缺失的预览图/指纹）----
+            if (pathname === '/api/ads/rescan' && method === 'POST') {
+                const body = await readBody(req).catch(() => ({}));
+                const task = body.taskId
+                    ? store.get(String(body.taskId))
+                    : store.findByGid(String(body.gid || ''))[0];
+                if (!task) { sendJson(res, 404, { ok: false, error: '任务不存在' }); return; }
+
+                const dataDir = path.dirname(config.file);
+                const dl = config.get('downloadDir');
+                const dir = path.join(dl, task.folder || '');
+                let workDir = dir;
+                let tmpDir = null;
+                try {
+                    if (!fs.existsSync(dir)) {
+                        const zipPath = path.join(dl, `${task.folder}.zip`);
+                        if (!fs.existsSync(zipPath)) {
+                            sendJson(res, 400, { ok: false, error: '原目录与 zip 都不存在（可能已被清理）' });
+                            return;
+                        }
+                        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-rescan-'));
+                        extractImagesFromZip(zipPath, tmpDir);
+                        workDir = tmpDir;
+                    }
+                    const r = await adfilter.run({
+                        dir: workDir,
+                        task,
+                        cfg: config,
+                        dataDir,
+                        logger,
+                        mode: 'detect'          // 只提取/收录，不动已有文件
+                    });
+                    if (tmpDir) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) { /* ignore */ } }
+                    sendJson(res, 200, {
+                        ok: true,
+                        verdict: r.verdict,
+                        candidate: r.candidate,
+                        collected: (r.scan && r.scan.collected) || 0
+                    });
+                } catch (e) {
+                    if (tmpDir) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e2) { /* ignore */ } }
+                    sendJson(res, 500, { ok: false, error: e.message });
+                }
+                return;
             }
 
             // ---- 广告清理任务：上传本地 zip（bare body）→ 扫描预览 ----
