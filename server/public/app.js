@@ -884,6 +884,32 @@
         $('#btn-ads-jobs-refresh').addEventListener('click', loadAdsJobs);
         $('#btn-ads-lib-refresh').addEventListener('click', loadAdsLibrary);
 
+        // 测试 nhentai API Key（v2 /api/v2/user 需认证：有效=200，无效=401）
+        const nhTestBtn = $('#btn-nh-test');
+        if (nhTestBtn) {
+            nhTestBtn.addEventListener('click', async () => {
+                const btn = nhTestBtn;
+                const st = $('#nh-test-status');
+                const input = $('#set-nhApiKey');
+                btn.disabled = true;
+                if (st) st.textContent = '校验中…';
+                try {
+                    const r = await api('/api/nh/test', {
+                        method: 'POST',
+                        body: { apiKey: input ? String(input.value).trim() : '' }
+                    });
+                    const user = r.user && r.user.username ? `（用户 ${r.user.username}）` : '';
+                    if (st) st.textContent = r.ok ? `✓ 有效${user} → 45 次/分钟` : `✗ ${r.error || '无效'}`;
+                    toast(r.ok ? 'nhentai API Key 有效（45 次/分钟）' : 'Key 校验失败：' + (r.error || ''), r.ok ? 'ok' : 'err');
+                } catch (e) {
+                    if (st) st.textContent = '✗ ' + e.message;
+                    toast('校验失败：' + esc(e.message), 'err');
+                } finally {
+                    btn.disabled = false;
+                }
+            });
+        }
+
         // 广告图库：从已下载的 zip 重新提取广告页，补齐历史缺失的预览图/指纹
         $('#btn-ads-rescan').addEventListener('click', async () => {
             const btn = $('#btn-ads-rescan');

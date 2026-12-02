@@ -218,6 +218,13 @@
                         <label class="field span2"><span>本子页面 URL 模板（{gid} 占位，HTML 备用源）</span><input type="text" id="set-metaUrlTemplate"></label>
                         <label class="field span2"><span>v2 API 模板（{gid} 占位；<b>留空=自动使用官方 v2 API</b>，推荐留空）</span><input type="text" id="set-apiUrlTemplate" placeholder="留空=自动使用官方 v2 API"></label>
                         <label class="field span2"><span>nhentai API Key（可选；填入后 v2 额度 <b>45 次/分钟</b>，匿名 20 次/分钟）</span><input type="text" id="set-nhApiKey" placeholder="nhentai.net → Settings → API Keys"></label>
+                        <div class="field span2">
+                            <span>Key 校验（nhentai 后台的 API Key 只有被真正使用过才不再显示 Never used）</span>
+                            <div class="inline-row">
+                                <button id="btn-nh-test" class="btn">🔌 测试 nhentai API Key</button>
+                                <span id="nh-test-status" class="muted small"></span>
+                            </div>
+                        </div>
                         <label class="field span2"><span>浏览器 Cookie（仅 HTML 兜底时使用；v2 API 不需要）</span><input type="text" id="set-nhCookie" placeholder="可选"></label>
                         <label class="field check"><input type="checkbox" id="set-preferCoverHost"><span>优先使用封面所在 CDN 节点</span></label>
                         <label class="field span2"><span>CDN 节点列表（每行一个）</span><textarea id="set-cdnBaseUrls" rows="6" spellcheck="false"></textarea></label>

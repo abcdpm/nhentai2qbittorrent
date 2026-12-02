@@ -223,6 +223,16 @@ async function fetchMetaFromV2(gid, config, logger, template) {
         if (logger) logger.warn(`v2 API 限流（${url}），retry-after=${ra}s`);
         throw new RateLimitError(ra);
     }
+    if (res.status === 401 && apiKey) {
+        // Key 失效时 gallery 端点其实仍按匿名读取（静默忽略无效 Key）→ 去掉 Authorization 重试一次
+        if (logger) logger.warn('nhentai API Key 无效（401），改用匿名请求重试（20 次/分钟）');
+        delete headers['Authorization'];
+        try {
+            res = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
+        } catch (e) {
+            throw new Error(`请求失败: ${e.message}`);
+        }
+    }
     if (res.status === 403) {
         const err = new Error('403 被拦截（Cloudflare/反爬）');
         err.status = 403;
@@ -244,6 +254,41 @@ async function fetchMetaFromV2(gid, config, logger, template) {
         logger.info(`元数据来源: ${src}${apiKey ? '（API Key）' : '（匿名 20 次/分钟）'} → media_id=${meta.mediaId}, ${meta.numPages} 页`);
     }
     return meta;
+}
+
+/**
+ * 校验 nhentai API Key 是否有效。
+ * 判据（实测）：`GET /api/v2/user` 需要认证 —— 无 Key / 无效 Key 均返回 401，有效 Key 返回 200（含用户信息）。
+ * 注意：gallery 详情端点对无效 Key 会静默按匿名处理（仍 200），所以必须用 /user 才能真正确认 Key 是否生效
+ *      （这也是 nhentai 账号里 API Key 显示 "Never used" 的原因：此前我们的请求从未带过 Key）。
+ */
+async function verifyApiKey(config, logger, overrideKey) {
+    const apiKey = String(overrideKey != null ? overrideKey : (config.get('nhApiKey') || '')).trim();
+    if (!apiKey) return { ok: false, error: '未配置 API Key（匿名额度 20 次/分钟）' };
+
+    const headers = {
+        'User-Agent': config.get('userAgent') || 'nh-download-server',
+        'Accept': 'application/json',
+        'Authorization': `Key ${apiKey}`
+    };
+    let res;
+    try {
+        res = await fetch('https://nhentai.net/api/v2/user', { headers, signal: AbortSignal.timeout(15000) });
+    } catch (e) {
+        return { ok: false, error: `请求失败: ${e.message}` };
+    }
+    if (res.status === 200) {
+        let user = null;
+        try { user = await res.json(); } catch (e) { /* 非 JSON 也算通过 */ }
+        if (logger) {
+            const name = user && user.username ? `（用户 ${user.username}）` : '';
+            logger.info(`nhentai API Key 校验通过${name} → 45 次/分钟`);
+        }
+        return { ok: true, user };
+    }
+    if (res.status === 401) return { ok: false, error: 'API Key 无效或已过期（nhentai.net → Settings → API Keys）' };
+    if (res.status === 429) return { ok: false, error: '被限流（429），请稍后再试' };
+    return { ok: false, error: `HTTP ${res.status}` };
 }
 
 /**
@@ -285,4 +330,4 @@ async function fetchGalleryMeta(gid, config, logger) {
     throw err;
 }
 
-module.exports = { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, hasExtraneousAdsTag, RateLimitError, TYPE_MAP };
+module.exports = { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, verifyApiKey, hasExtraneousAdsTag, RateLimitError, TYPE_MAP };

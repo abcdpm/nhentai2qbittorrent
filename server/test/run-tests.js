@@ -2739,6 +2739,40 @@ test('fetch-previews：任务记录已被删除（只剩图库页码）时仍能
 });
 
 
+test('API：/api/nh/test 校验 nhentai API Key（未配置时明确提示且不发起请求）', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('nhtest');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const res = await fetch(base + '/api/nh/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ apiKey: '' })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.ok, false);
+        assert.ok(/未配置 API Key/.test(d.error || ''), '空 Key 应明确提示未配置（且不发起网络请求）');
+
+        // 未带密钥访问该接口仍应 401（业务接口需鉴权）
+        const unauth = await fetch(base + '/api/nh/test', { method: 'POST' });
+        assert.strictEqual(unauth.status, 401, '校验接口本身需要鉴权');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
 /**************************************************************************
  * 运行器
  *************************************************************************/

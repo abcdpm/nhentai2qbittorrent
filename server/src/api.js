@@ -13,7 +13,7 @@ const { createZipFromDir } = require('./zip');
 const adfilter = require('./adfilter');
 const visuals = require('./visuals');
 const { AdsJobManager, extractImagesFromZip } = require('./adsjobs');
-const { fetchGalleryMeta } = require('./nhentai');
+const { fetchGalleryMeta, verifyApiKey } = require('./nhentai');
 const { uploadToLanraragi } = require('./downloader');
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = {
@@ -502,6 +502,19 @@ function createHandler(ctx) {
                 urls = urls.map(u => u.trim()).filter(Boolean).slice(0, 30);
                 const results = await Promise.all(urls.map(u => probeConnection(u)));
                 sendJson(res, 200, { ok: true, results });
+                return;
+            }
+
+            // ---- nhentai API Key 校验（设置页「测试 nhentai API Key」）----
+            // 判据：v2 /api/v2/user 需要认证（无 Key/无效 Key=401，有效=200），gallery 端点则会静默忽略无效 Key
+            if (pathname === '/api/nh/test' && method === 'POST') {
+                const body = await readBody(req).catch(() => ({}));
+                try {
+                    const r = await verifyApiKey(config, logger, body.apiKey);
+                    sendJson(res, 200, r);
+                } catch (e) {
+                    sendJson(res, 200, { ok: false, error: e.message });
+                }
                 return;
             }
 
