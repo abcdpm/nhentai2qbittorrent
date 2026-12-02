@@ -1,7 +1,59 @@
 'use strict';
+const path = require('path');
 const { sleep, uuid, nowIso, galleryFolderName, stripTags } = require('./util');
 
-const ACTIVE_STATUSES = ['queued', 'downloading'];
+// finalizing：下载已完成、正在执行收尾（广告清理 / 压缩 / 上传 LRR）——视作活动任务
+const ACTIVE_STATUSES = ['queued', 'downloading', 'finalizing'];
+
+/**
+ * 收尾 worker：单并发串行执行 finalizeTask（广告移除 → 压缩 → 清理 → 上传 LRR）。
+ * 目的：下载队列只负责下载，收尾挪到后置队列 —— 压缩/上传再慢也不会阻塞下一本下载。
+ */
+class FinalizeWorker {
+    constructor(downloader, store, logger) {
+        this.downloader = downloader;
+        this.store = store;
+        this.logger = logger;
+        this.queue = [];
+        this.running = false;
+    }
+
+    size() {
+        return this.queue.length + (this.running ? 1 : 0);
+    }
+
+    push(task, summary) {
+        this.queue.push({ task, summary });
+        this._drain();
+    }
+
+    async _drain() {
+        if (this.running) return;
+        this.running = true;
+        while (this.queue.length) {
+            const { task, summary } = this.queue.shift();
+            try {
+                if (this.logger) this.logger.info(`[gid:${task.gid}] 开始收尾（广告清理 / 压缩 / 上传）…`);
+                await this.downloader.finalizeTask(task, summary, {});
+                task.status = summary.ok ? 'completed' : (summary.done > 0 ? 'completed_with_errors' : 'failed');
+                if (!summary.ok) task.error = `${summary.failed} 页下载失败`;
+            } catch (e) {
+                task.status = summary && summary.done > 0 ? 'completed_with_errors' : 'failed';
+                task.error = e.message;
+                if (this.logger) this.logger.error(`[gid:${task.gid}] 收尾失败: ${e.message}`);
+            } finally {
+                task.finishedAt = nowIso();
+                this.store.persist();
+            }
+        }
+        this.running = false;
+    }
+
+    /** 等待队列清空（stop / 测试用） */
+    async drain() {
+        while (this.running || this.queue.length) await sleep(50);
+    }
+}
 
 /** 校验外部传入的元数据（油猴脚本推送时附带，服务端即可零元数据请求、纯 CDN 下载） */
 function sanitizeMeta(raw, gid) {
@@ -19,7 +71,16 @@ function sanitizeMeta(raw, gid) {
     const host = String(raw.coverHost == null ? '' : raw.coverHost).trim().replace(/\/+$/, '');
     if (/^https?:\/\/[a-z0-9.\-]+(:\d+)?$/i.test(host)) coverHost = host;
 
-    return { gid: String(gid || raw.gid || ''), mediaId, numPages, extMap, coverHost, title: sanitizeTitle(raw.title) };
+    return {
+        gid: String(gid || raw.gid || ''),
+        mediaId,
+        numPages,
+        extMap,
+        coverHost,
+        title: sanitizeTitle(raw.title),
+        // nhentai 标签「extraneous ads」= 本子含多余广告页 → 交给 adfilter 走更宽松的扫描档位
+        hasAdsTag: raw.hasAdsTag === true || raw.hasAdsTag === 'true' || raw.hasAdsTag === 1
+    };
 }
 
 /** 提取推送附带的标题（raw.title 或 meta.title），清洗后与 gid 相同/为空则返回 '' 交由调用方兜底 */
@@ -43,11 +104,26 @@ class QueueManager {
         this.current = null;      // 当前任务 id
         this._controller = null;
         this._loopPromise = null;
+        this.finalizer = new FinalizeWorker(downloader, store, logger);
     }
 
     start() {
         if (this.running) return;
         this.running = true;
+        // 服务重启后：把上次退出时卡在 finalizing 的任务重新交给收尾 worker（避免永久卡住）
+        for (const t of this.store.list({ status: 'finalizing' })) {
+            const done = t.done || 0;
+            const failed = t.failed || 0;
+            const summary = {
+                ok: failed === 0 && done > 0,
+                done,
+                failed,
+                total: t.total || 0,
+                dir: path.join(this.config.get('downloadDir'), t.folder || '')
+            };
+            if (this.logger) this.logger.warn(`[gid:${t.gid}] 恢复未完成的收尾任务（上次退出时正在压缩/上传）`);
+            this.finalizer.push(t, summary);
+        }
         this._loopPromise = this._loop();
     }
 
@@ -56,6 +132,9 @@ class QueueManager {
         if (this._controller) this._controller.abort();
         if (this._loopPromise) {
             try { await this._loopPromise; } catch (e) { /* ignore */ }
+        }
+        if (this.finalizer) {
+            try { await this.finalizer.drain(); } catch (e) { /* ignore */ }
         }
         this.store.flush();
     }
@@ -226,11 +305,16 @@ class QueueManager {
                 try {
                     const summary = await this.downloader.downloadGallery(next, {
                         signal: this._controller.signal,
-                        onProgress: () => this.store.persist()
+                        onProgress: () => this.store.persist(),
+                        inlineFinalize: false        // 收尾（广告/压缩/上传）交给后置 worker，不阻塞下一本
                     });
                     if (this._controller.signal.aborted) {
                         next.status = 'cancelled';
                         next.error = '用户取消';
+                    } else if (summary && summary.pendingFinalize) {
+                        next.status = 'finalizing';
+                        next.error = null;
+                        this.finalizer.push(next, summary);
                     } else {
                         next.status = summary.ok ? 'completed' : (summary.done > 0 ? 'completed_with_errors' : 'failed');
                         if (!summary.ok) next.error = `${summary.failed} 页下载失败`;
@@ -245,7 +329,8 @@ class QueueManager {
                         if (this.logger) this.logger.error(`[gid:${next.gid}] 任务失败: ${e.message}`);
                     }
                 } finally {
-                    next.finishedAt = nowIso();
+                    // finalizing 任务由收尾 worker 负责收尾并写 finishedAt
+                    if (next.status !== 'finalizing') next.finishedAt = nowIso();
                     this.current = null;
                     this._controller = null;
                     this.store.persist();
@@ -262,5 +347,5 @@ class QueueManager {
     }
 }
 
-module.exports = { QueueManager, ACTIVE_STATUSES };
+module.exports = { QueueManager, FinalizeWorker, ACTIVE_STATUSES };
 

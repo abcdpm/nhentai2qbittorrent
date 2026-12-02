@@ -17,6 +17,9 @@ class FolderJanitor {
         this.logger = opts.logger;
         this.intervalMs = opts.intervalMs || DEFAULT_INTERVAL;
         this.rmFn = opts.rmFn || ((dir) => { fs.rmSync(dir, { recursive: true, force: true }); });
+        this.adBackupDays = Number(opts.adBackupDays) > 0 ? Number(opts.adBackupDays) : 14;
+        this.extraCleanups = Array.isArray(opts.extraCleanups) ? opts.extraCleanups : [];
+        this._lastAdsCleanup = 0;
         this.file = path.join(this.dataDir, 'cleanup.json');
         this.items = readJson(this.file, []);
         if (!Array.isArray(this.items)) this.items = [];
@@ -62,6 +65,9 @@ class FolderJanitor {
     }
 
     async _tick() {
+        // 顺带清理过期的广告页备份（<本子>/_ads/，默认保留 14 天，每小时最多扫一次）
+        this._cleanupAdsBackups();
+
         // 顺带清理下载根目录残留的 *.zip.part 临时文件
         try {
             for (const f of fs.readdirSync(this.downloadDir)) {
@@ -111,6 +117,62 @@ class FolderJanitor {
     _drop(item) {
         this.items = this.items.filter(i => i !== item);
         this.persist();
+    }
+
+    /**
+     * 清理过期的广告页备份：<下载目录>/<本子>/_ads/ 下超过 adBackupDays 的文件。
+     * 每小时最多执行一次；_ads 清空后顺带删除该目录。不触碰下载目录之外、也不删主目录页面。
+     */
+    _cleanupAdsBackups() {
+        const now = Date.now();
+        if (now - this._lastAdsCleanup < 60 * 60 * 1000) return;
+        this._lastAdsCleanup = now;
+
+        const days = this.adBackupDays;
+        const cutoff = now - days * 24 * 3600 * 1000;
+        let names = [];
+        try { names = fs.readdirSync(this.downloadDir); } catch (e) { return; }
+
+        let removed = 0;
+        for (const name of names) {
+            const adsDir = path.join(this.downloadDir, name, '_ads');
+            let files = [];
+            try { files = fs.readdirSync(adsDir); } catch (e) { continue; }
+            for (const f of files) {
+                const p = path.join(adsDir, f);
+                try {
+                    if (fs.statSync(p).mtimeMs < cutoff) { fs.unlinkSync(p); removed++; }
+                } catch (e) { /* 单个文件失败不影响其它 */ }
+            }
+            try {
+                if (!fs.readdirSync(adsDir).length) fs.rmdirSync(adsDir);
+            } catch (e) { /* ignore */ }
+        }
+
+        // 归档备份 data/ads/archive/<gid>/（压缩后删文件夹时广告页会被移到这里，同样按 TTL 清理）
+        const archRoot = path.join(this.dataDir, 'ads', 'archive');
+        let archGids = [];
+        try { archGids = fs.readdirSync(archRoot); } catch (e) { archGids = []; }
+        for (const g of archGids) {
+            const d = path.join(archRoot, g);
+            let files = [];
+            try { files = fs.readdirSync(d); } catch (e) { continue; }
+            for (const f of files) {
+                const p = path.join(d, f);
+                try {
+                    if (fs.statSync(p).mtimeMs < cutoff) { fs.unlinkSync(p); removed++; }
+                } catch (e) { /* ignore */ }
+            }
+            try { if (!fs.readdirSync(d).length) fs.rmdirSync(d); } catch (e) { /* ignore */ }
+        }
+        if (removed && this.logger) {
+            this.logger.info(`已清理过期广告页备份 ${removed} 个文件（保留 ${days} 天）`);
+        }
+
+        // 其它定时清理（如「本地压缩包广告清理」任务缓存过期回收），共用同一小时节流
+        for (const fn of this.extraCleanups) {
+            try { fn(); } catch (e) { if (this.logger) this.logger.warn(`附加清理任务失败: ${e.message}`); }
+        }
     }
 
     persist() {

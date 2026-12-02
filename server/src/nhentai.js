@@ -44,7 +44,20 @@ function parseGalleryHtml(html, gid) {
     }
     if (!title) title = `gallery-${gid}`;
 
-    return { gid: String(gid), mediaId, numPages, title, extMap, coverHost };
+    // nhentai 官方 tag「extraneous ads」= 本子含多余广告页（社区标注）。
+    // 命中则该本子按"广告概率高"处理（扫描窗口更大、阈值更松），详见 adfilter。
+    const hasAdsTag = /extraneous[\s_-]*ads/i.test(html);
+
+    return { gid: String(gid), mediaId, numPages, title, extMap, coverHost, hasAdsTag };
+}
+
+/** 从 v2/旧版 JSON 的 tags 里识别 extraneous ads 标签 */
+function hasExtraneousAdsTag(json) {
+    const list = json && Array.isArray(json.tags) ? json.tags : [];
+    return list.some(t => {
+        const name = t && (t.name || t.slug) ? String(t.name || t.slug) : '';
+        return /^extraneous[\s_-]*ads$/i.test(name.trim());
+    });
 }
 
 /** 解析 JSON API 响应（兼容官方 v2 与旧版格式），与 HTML 解析结果同构 */
@@ -60,7 +73,7 @@ function parseGalleryApi(json, gid) {
             const m = String(p.path || '').match(/\.([a-z0-9]+)$/i);
             return m ? m[1].toLowerCase() : 'jpg';
         });
-        return { gid: String(gid), mediaId, numPages, title, extMap, coverHost: null };
+        return { gid: String(gid), mediaId, numPages, title, extMap, coverHost: null, hasAdsTag: hasExtraneousAdsTag(json) };
     }
 
     // 旧版：{ images:{pages:[{t}]} }
@@ -69,7 +82,7 @@ function parseGalleryApi(json, gid) {
     const numPages = json.num_pages || pages.length;
     const title = (json.title && (json.title.pretty || json.title.english || json.title.japanese)) || `gallery-${gid}`;
     const extMap = pages.map(p => TYPE_MAP[p && p.t] || 'jpg');
-    return { gid: String(gid), mediaId, numPages, title, extMap, coverHost: null };
+    return { gid: String(gid), mediaId, numPages, title, extMap, coverHost: null, hasAdsTag: hasExtraneousAdsTag(json) };
 }
 
 class RateLimitError extends Error {
@@ -209,4 +222,4 @@ async function fetchGalleryMeta(gid, config, logger) {
     throw err;
 }
 
-module.exports = { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, RateLimitError, TYPE_MAP };
+module.exports = { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, hasExtraneousAdsTag, RateLimitError, TYPE_MAP };

@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { sleep, parseRetryAfter, formatBytes, nowIso, galleryFolderName } = require('./util');
 const { fetchGalleryMeta } = require('./nhentai');
 const { createZipFromDir, readZipEntries } = require('./zip');
+const adfilter = require('./adfilter');
 
 /**************************************************************************
  * 文件头魔数校验 —— “下载完整”的核心判定：非空 + 格式文件头匹配
@@ -503,7 +504,50 @@ class Downloader {
         task.convertedToWebp = !!(cfg.get('convertToWebp') && this.converter.available);
         task.folderPath = dir;
 
-        // 3. 完整性校验通过后压缩为 zip（名字同样以 [id] 结尾，可直接导入 LANraragi）
+        const summary = {
+            ok: task.failed === 0 && task.done > 0,
+            done: task.done,
+            failed: task.failed,
+            total: task.total,
+            dir
+        };
+
+        // 收尾（广告移除 → 压缩 → 清理 → 上传 LRR）可延后：队列传 inlineFinalize=false 时
+        // 只返回下载结果，由后置 worker 执行收尾，避免阻塞下一本下载
+        if (opts.inlineFinalize === false) return Object.assign({}, summary, { pendingFinalize: true });
+        return this.finalizeTask(task, summary, opts);
+    }
+
+    /**
+     * 收尾阶段（可后置到独立 worker 执行）：
+     *   广告页识别/移除 → 压缩 zip → 清理原文件夹 → 上传 LANraragi
+     * 全流程异常隔离：任一步失败只记录字段，绝不抛给队列。返回下载 summary。
+     */
+    async finalizeTask(task, summary, opts = {}) {
+        const cfg = this.config;
+        const dir = summary.dir;
+        const onProgress = opts.onProgress || (() => {});
+        const log = (m) => { if (this.logger) this.logger.info(`[gid:${task.gid}] ${m}`); };
+
+        // 3. 广告页识别/移除（auto 模式移到 <本子>/_ads/，可回滚）
+        if (task.failed === 0 && task.done > 0 && cfg.get('adFilterMode') !== 'off') {
+            try {
+                const ads = await adfilter.run({
+                    dir,
+                    task,
+                    cfg,
+                    dataDir: path.dirname(cfg.file),
+                    logger: this.logger
+                });
+                task.adsScan = ads.scan;
+                if (ads.removed.length) task.adsRemoved = ads.removed.length;
+            } catch (e) {
+                task.adsError = e.message;
+                if (this.logger) this.logger.warn(`[gid:${task.gid}] ⚠ 广告页检测失败（不影响本任务）: ${e.message}`);
+            }
+        }
+
+        // 4. 压缩为 zip（名字以 [id] 结尾，可直接导入 LANraragi）+ 清理 + 上传
         if (task.failed === 0 && task.done > 0 && cfg.get('zipAfterVerify')) {
             const zipName = `${task.folder}.zip`;
             const zipPath = path.join(cfg.get('downloadDir'), zipName);
@@ -514,15 +558,24 @@ class Downloader {
                 }
                 const r = createZipFromDir(dir, zipPath);
                 const entries = readZipEntries(zipPath);
-                if (entries.length !== task.done) {
-                    // 条目数不符不视为任务失败：保留文件夹供人工核对（常见于 SMB 残留文件）
-                    task.zipError = `压缩包条目数不符 (${entries.length}/${task.done})，保留原文件夹`;
+                // 已移除广告页时，条目数基线要相应减少，否则会误报「条目数不符」
+                const expectedEntries = Math.max(0, task.done - (task.adsRemoved || 0));
+                if (entries.length !== expectedEntries) {
+                    task.zipError = `压缩包条目数不符 (${entries.length}/${expectedEntries}`
+                        + `${task.adsRemoved ? `，已移除 ${task.adsRemoved} 页广告` : ''})，保留原文件夹`;
                     log(`⚠ ${task.zipError}`);
                 } else {
                     task.zipFile = zipName;
                     task.zipBytes = r.bytes;
                     log(`已压缩: ${zipName} (${formatBytes(r.bytes)}, ${r.entries} 个文件)`);
                     if (!cfg.get('keepFolderAfterZip')) {
+                        // 先把 _ads/ 归档到 data/ads/archive/<gid>/：否则删文件夹会把广告页备份一起删掉（无法回滚）
+                        try {
+                            const arch = adfilter.archiveAds(dir, task.gid, path.dirname(cfg.file));
+                            if (arch.moved.length) {
+                                log(`广告页备份已归档: ${arch.moved.length} 页 → data/ads/archive/${task.gid}`);
+                            }
+                        } catch (e) { /* 归档失败不影响后续压缩/删除 */ }
                         if (await removeDirWithRetry(dir)) {
                             task.folderRemoved = true;
                             log(`已清理原图片文件夹: ${task.folder}`);
@@ -539,7 +592,6 @@ class Downloader {
                         try {
                             const lrr = await uploadToLanraragi(zipPath, task, cfg, this.logger);
                             task.lrrUploaded = { arcid: (lrr && (lrr.arcid || lrr.id)) || null, at: nowIso() };
-                            // 上传成功后按设置删除本地 zip（LANraragi 已接管内容；删除失败仅告警并保留压缩包）
                             if (cfg.get('lrrDeleteZipAfterUpload')) {
                                 if (await removeFileWithRetry(zipPath)) {
                                     task.zipDeletedAfterLrr = true;
@@ -560,20 +612,14 @@ class Downloader {
                 log(`压缩失败，保留原文件夹: ${e.message}`);
             }
         }
-        onProgress(task);
 
+        onProgress(task);
         const failedPages = task.pages.filter(p => p.status !== 'done');
         log(`结束：成功 ${task.done}/${task.total}，失败 ${task.failed}` +
             (failedPages.length
                 ? `；失败页明细: ${failedPages.map(p => `${p.n}页(${p.error || '未知原因'})`).join('、')}`
                 : ''));
-        return {
-            ok: task.failed === 0 && task.done > 0,
-            done: task.done,
-            failed: task.failed,
-            total: task.total,
-            dir
-        };
+        return summary;
     }
 }
 

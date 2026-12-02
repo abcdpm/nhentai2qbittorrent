@@ -30,6 +30,22 @@ const DEFAULTS = {
     lrrCategory: '',            // 可选：上传到指定分类 ID
     lrrDeleteZipAfterUpload: false, // 上传 LANraragi 成功后自动删除本地 zip 压缩包（仅上传成功后删除；默认关闭）
     lrrUploadIntervalMs: 3000,  // 连续上传 LANraragi 的最小间隔（毫秒）：上传串行执行，避免批量任务快速连传把 LRR 打爆；0=不限速
+    // 广告页识别与移除（汉化组末尾的招募/推广页）
+    adFilterMode: 'auto',           // off | detect（只标记不删）| auto（自动移到 <本子>/_ads/，可回滚）
+    adFilterMinPages: 8,            // 少于该页数不扫描（护栏，避免误伤短篇）
+    adFilterWindowStart: 8,         // 带 extraneous ads 标签：初始扫描末尾页数
+    adFilterWindowNoTag: 4,         // 不带该标签（广告概率低）：初始扫描页数，更保守
+    adFilterWindowMax: 20,          // 动态扩展上限（窗口被广告占满时每次 +2 页）
+    adFilterMinScore: 0.8,          // 直接判定为广告的分数阈值
+    adFilterChainScore: 0.5,        // 连片判定：单页阈值（相邻页也达该值才入选）
+    adFilterDimShareMin: 0.6,       // 维度门控：宽/高众数占比低于该值则禁用该维度信号
+    adFilterKeepPages: 5,           // 至少保留页数
+    adFilterMaxRemove: 8,           // 单本最多移除页数
+    adFilterAdBackupDays: 14,       // 被移除广告页（_ads/）保留天数，便于回滚
+    adFilterJobDays: 7,             // 「本地压缩包广告清理」任务的缓存天数（data/ads/jobs）
+    adFilterUsePhash: true,         // 感知哈希指纹库（需 sharp；缺失时自动降级为仅 sha1）
+    adFilterUseQR: true,            // 二维码检出（需 sharp + jsqr；实测广告页零误报，缺失时自动降级）
+    adFilterPhashMaxDist: 8,        // 感知哈希汉明距离阈值（≤ 该值视为同一张广告图）
     // 源站适配（高级项，一般无需修改；测试/镜像时可覆盖）
     metaUrlTemplate: 'https://nhentai.net/g/{gid}/',
     apiUrlTemplate: '',         // 留空=不使用官方 API（限流严重，不推荐）；如需可填 https://nhentai.net/api/v2/galleries/{gid}

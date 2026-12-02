@@ -52,7 +52,7 @@ class TaskStore {
     }
 
     counts() {
-        const c = { total: this.tasks.length, queued: 0, downloading: 0, completed: 0, completed_with_errors: 0, failed: 0, cancelled: 0 };
+        const c = { total: this.tasks.length, queued: 0, downloading: 0, finalizing: 0, completed: 0, completed_with_errors: 0, failed: 0, cancelled: 0 };
         for (const t of this.tasks) {
             if (c[t.status] !== undefined) c[t.status]++;
         }

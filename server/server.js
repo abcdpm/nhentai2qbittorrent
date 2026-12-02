@@ -20,6 +20,7 @@ const { Downloader } = require('./src/downloader');
 const { QueueManager } = require('./src/queue');
 const { StateStore } = require('./src/state');
 const { FolderJanitor } = require('./src/janitor');
+const { AdsJobManager } = require('./src/adsjobs');
 const { AuthManager } = require('./src/auth');
 const { createHandler } = require('./src/api');
 
@@ -53,9 +54,18 @@ function bootstrap() {
     const recovered = store.recoverInterrupted();
     if (recovered > 0) logger.info(`已恢复 ${recovered} 个中断的下载任务`);
 
+    // 本地压缩包广告清理任务（上传 zip → 预览 → 下载干净包；缓存 adFilterJobDays 天）
+    const adsJobs = new AdsJobManager({
+        dataDir: DATA_DIR,
+        cacheDays: config.get('adFilterJobDays'),
+        logger
+    });
+
     const janitor = new FolderJanitor({
         dataDir: DATA_DIR,
         downloadDir: config.get('downloadDir'),
+        adBackupDays: config.get('adFilterAdBackupDays'),
+        extraCleanups: [() => adsJobs.cleanupExpired()],
         logger
     });
     janitor.start();
@@ -78,7 +88,7 @@ function bootstrap() {
     if (auth.isOidcEnabled()) {
         logger.info(`OIDC 单点登录已启用（SSO 为登录主入口，账号密码为备用登录）`);
     }
-    const handler = createHandler({ config, store, keys, queue, logger, downloader, state, janitor, auth });
+    const handler = createHandler({ config, store, keys, queue, logger, downloader, state, janitor, auth, adsJobs });
     const server = http.createServer((req, res) => {
         handler(req, res).catch(e => {
             logger.error(`未捕获的请求异常: ${e.message}`);
