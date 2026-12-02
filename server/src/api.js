@@ -7,6 +7,11 @@ const { parse } = require('url');
 
 const VERSION = process.env.APP_VERSION || (() => { try { return require('../package.json').version; } catch (e) { return 'dev'; } })();
 const { SESSION_COOKIE } = require('./auth');
+const { nowIso } = require('./util');
+const { createZipFromDir } = require('./zip');
+const adfilter = require('./adfilter');
+const { AdsJobManager, extractImagesFromZip } = require('./adsjobs');
+const { uploadToLanraragi } = require('./downloader');
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = {
     '.html': 'text/html; charset=utf-8',
@@ -14,6 +19,11 @@ const MIME = {
     '.css': 'text/css; charset=utf-8',
     '.svg': 'image/svg+xml',
     '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.zip': 'application/zip',
     '.ico': 'image/x-icon',
     '.json': 'application/json; charset=utf-8'
 };
@@ -63,6 +73,37 @@ function readBody(req, limit = 1024 * 1024) {
         });
         req.on('error', reject);
     });
+}
+
+/** 读取原始二进制 body（上传 zip 用；默认上限 512MB） */
+function readRawBody(req, limit = 512 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        const chunks = [];
+        req.on('data', (c) => {
+            size += c.length;
+            if (size > limit) { reject(new Error('文件过大（上限 512MB）')); req.destroy(); return; }
+            chunks.push(c);
+        });
+        req.on('end', () => resolve(Buffer.concat(chunks)));
+        req.on('error', reject);
+    });
+}
+
+/** 发送本地文件（广告页预览图 / 干净 zip 下载） */
+function sendFile(res, file, opts = {}) {
+    let stat;
+    try { stat = fs.statSync(file); } catch (e) { sendJson(res, 404, { ok: false, error: '文件不存在' }); return; }
+    const ext = path.extname(file).toLowerCase();
+    const headers = {
+        'Content-Type': opts.type || MIME[ext] || 'application/octet-stream',
+        'Content-Length': stat.size
+    };
+    if (opts.download) {
+        headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(opts.download)}`;
+    }
+    res.writeHead(200, headers);
+    fs.createReadStream(file).pipe(res);
 }
 
 function extractApiKey(req, query) {
@@ -136,6 +177,42 @@ function probeConnection(rawUrl, timeoutMs = 5000) {
  */
 function createHandler(ctx) {
     const { config, store, keys, queue, logger, downloader, state, janitor, auth } = ctx;
+
+    // 本地压缩包广告清理任务（Web「广告清理」标签页；缓存 adFilterJobDays 天）
+    const adsJobs = ctx.adsJobs || new AdsJobManager({
+        dataDir: path.dirname(config.file),
+        cacheDays: Number(config.get('adFilterJobDays')) || 7,
+        logger
+    });
+
+    /** 图库某张广告图的本地文件：按指纹库记录反查「本子的 _ads/」或「data/ads/archive/<gid>/」 */
+    function findAdFile(sha1) {
+        try {
+            const dataDir = path.dirname(config.file);
+            const lib = new adfilter.AdLibrary(dataDir);
+            const rec = lib.data.sha1[String(sha1)];
+            if (!rec) return null;
+
+            const dirs = [];
+            for (const key of rec.pages || []) {
+                const gid = String(key).split(':')[0];
+                for (const t of store.findByGid(gid).filter(x => x.folder)) {
+                    dirs.push(path.join(config.get('downloadDir'), t.folder, adfilter.ADS_DIR));
+                }
+                dirs.push(adfilter.archiveDir(dataDir, gid));
+            }
+
+            for (const d of dirs) {
+                let files = [];
+                try { files = fs.readdirSync(d); } catch (e) { continue; }
+                for (const f of files) {
+                    const p = path.join(d, f);
+                    try { if (adfilter.sha1File(p) === String(sha1)) return p; } catch (e) { /* ignore */ }
+                }
+            }
+        } catch (e) { /* ignore */ }
+        return null;
+    }
 
     /**
      * 应用对外基址（子路径部署含前缀）：由 oidcRedirectUri 推导（去掉 /auth/oidc/callback）。
@@ -395,6 +472,250 @@ function createHandler(ctx) {
                 return;
             }
 
+            // ---- 广告图库：指纹列表（含命中的 gid）----
+            if (pathname === '/api/ads/library' && method === 'GET') {
+                const lib = new adfilter.AdLibrary(path.dirname(config.file));
+                const items = Object.entries(lib.data.sha1 || {}).map(([sha1, rec]) => ({
+                    sha1,
+                    hits: rec.hits || 0,
+                    gids: [...new Set((rec.pages || []).map(p => String(p).split(':')[0]))],
+                    lastSeen: rec.lastSeen || null
+                })).sort((a, b) => b.hits - a.hits);
+                const phashItems = (lib.data.phash || []).map(rec => ({
+                    phash: rec.h,
+                    hits: rec.hits || 0,
+                    gids: rec.gids || [],
+                    lastSeen: rec.lastSeen || null
+                })).sort((a, b) => b.hits - a.hits);
+                sendJson(res, 200, { ok: true, library: lib.summary(), items, phashItems });
+                return;
+            }
+            if (pathname === '/api/ads/library/whitelist' && method === 'POST') {
+                const body = await readBody(req).catch(() => ({}));
+                const lib = new adfilter.AdLibrary(path.dirname(config.file));
+                if (body.gid && body.remove === true) lib.unwhitelistGid(String(body.gid));
+                else if (body.gid) lib.whitelistGid(String(body.gid));
+                if (body.sha1) lib.blockSha1(String(body.sha1));
+                lib.save();
+                sendJson(res, 200, { ok: true, library: lib.summary(), whitelistGids: lib.data.whitelistGids });
+                return;
+            }
+            {
+                const m = pathname.match(/^\/api\/ads\/library\/([a-f0-9]{8,64})\/preview$/i);
+                if (m && method === 'GET') {
+                    const file = findAdFile(m[1]);
+                    if (!file) { sendJson(res, 404, { ok: false, error: '本地已无该广告图（可能超过保留期）' }); return; }
+                    sendFile(res, file);
+                    return;
+                }
+            }
+
+            // ---- 广告清理任务：上传本地 zip（bare body）→ 扫描预览 ----
+            if (pathname === '/api/ads/jobs' && method === 'POST') {
+                const name = String(query.name || 'upload.zip');
+                try {
+                    const buf = await readRawBody(req);
+                    if (!buf.length) { sendJson(res, 400, { ok: false, error: '请上传 zip 文件（请求体为二进制）' }); return; }
+                    const meta = await adsJobs.create({ name, buf });
+                    sendJson(res, 200, { ok: true, job: meta });
+                } catch (e) {
+                    sendJson(res, 400, { ok: false, error: e.message });
+                }
+                return;
+            }
+            if (pathname === '/api/ads/jobs' && method === 'GET') {
+                sendJson(res, 200, { ok: true, jobs: adsJobs.list() });
+                return;
+            }
+            {
+                const m = pathname.match(/^\/api\/ads\/jobs\/([A-Za-z0-9-]+)(\/.*)?$/);
+                if (m) {
+                    const id = m[1];
+                    const rest = m[2] || '';
+                    const job = adsJobs.get(id);
+                    if (!job) { sendJson(res, 404, { ok: false, error: '任务不存在或已过期' }); return; }
+
+                    if (!rest && method === 'GET') { sendJson(res, 200, { ok: true, job }); return; }
+                    if (!rest && method === 'DELETE') { adsJobs.remove(id); sendJson(res, 200, { ok: true }); return; }
+
+                    if (rest === '/apply' && method === 'POST') {
+                        const body = await readBody(req).catch(() => ({}));
+                        try {
+                            sendJson(res, 200, { ok: true, job: adsJobs.apply(id, body.pages) });
+                        } catch (e) {
+                            sendJson(res, 400, { ok: false, error: e.message });
+                        }
+                        return;
+                    }
+                    if (rest === '/download' && method === 'GET') {
+                        const which = query.which === 'in' ? 'in' : 'out';
+                        const file = adsJobs.filePath(id, which);
+                        if (!file) {
+                            sendJson(res, 404, {
+                                ok: false,
+                                error: which === 'out' ? '尚未生成干净压缩包（请先应用勾选）' : '原文件不存在'
+                            });
+                            return;
+                        }
+                        const base = String(job.name || 'book.zip').replace(/\.zip$/i, '');
+                        sendFile(res, file, { download: which === 'out' ? `${base}_clean.zip` : job.name });
+                        return;
+                    }
+                    const pm = rest.match(/^\/page\/(\d+)$/);
+                    if (pm && method === 'GET') {
+                        const file = adsJobs.pagePath(id, Number(pm[1]));
+                        if (!file) { sendJson(res, 404, { ok: false, error: '页面不存在' }); return; }
+                        sendFile(res, file);
+                        return;
+                    }
+                    sendJson(res, 404, { ok: false, error: '未知接口' });
+                    return;
+                }
+            }
+
+            // ---- 广告页：对已完成任务重扫（dry-run 预览，不改动任何文件）----
+            if (pathname === '/api/ads/scan' && method === 'POST') {
+                const body = await readBody(req).catch(() => ({}));
+                const task = body.taskId
+                    ? store.get(String(body.taskId))
+                    : store.findByGid(String(body.gid || ''))[0];
+                if (!task) { sendJson(res, 404, { ok: false, error: '任务不存在' }); return; }
+                const dir = path.join(config.get('downloadDir'), task.folder || '');
+                if (!fs.existsSync(dir)) {
+                    sendJson(res, 400, { ok: false, error: `目录不存在（可能已压缩后删除原文件夹）: ${task.folder}` });
+                    return;
+                }
+                try {
+                    const r = await adfilter.run({
+                        dir,
+                        task,
+                        cfg: config,
+                        dataDir: path.dirname(config.file),
+                        logger,
+                        mode: 'detect'
+                    });
+                    sendJson(res, 200, { ok: true, verdict: r.verdict, candidate: r.candidate, scan: r.scan });
+                } catch (e) {
+                    sendJson(res, 500, { ok: false, error: e.message });
+                }
+                return;
+            }
+
+            // ---- 广告页：回滚（恢复 _ads/ 文件 → 重新压缩 → 可选 LRR 删旧版+重传）----
+            if (pathname === '/api/ads/rollback' && method === 'POST') {
+                const body = await readBody(req).catch(() => ({}));
+                const task = body.taskId
+                    ? store.get(String(body.taskId))
+                    : store.findByGid(String(body.gid || ''))[0];
+                if (!task) { sendJson(res, 404, { ok: false, error: '任务不存在' }); return; }
+
+                const actions = Array.isArray(body.actions) && body.actions.length
+                    ? body.actions.map(String)
+                    : ['restore', 'rezip', 'lrrReplace'];
+                const dir = path.join(config.get('downloadDir'), task.folder || '');
+                const result = { actions, restored: [], failed: [], rezip: null, lrr: null };
+
+                try {
+                    if (actions.includes('redownload')) {
+                        // 整本重新下载：先删任务记录，再重新入队（否则会被「已存在」跳过）
+                        const gid = String(task.gid);
+                        const title = task.title;
+                        store.remove(task.id);
+                        const r = queue.enqueue([{ gid, title }]);
+                        result.redownload = { added: r.added.length, skipped: r.skipped };
+                        store.persist();
+                        sendJson(res, 200, Object.assign({ ok: true }, result));
+                        return;
+                    }
+
+                    if (actions.includes('restore')) {
+                        const dataDir = path.dirname(config.file);
+                        let restored = [];
+                        let failed = [];
+
+                        if (fs.existsSync(dir)) {
+                            const r = adfilter.restoreFromAds(dir);
+                            restored = r.restored;
+                            failed = r.failed;
+                        } else {
+                            // 目录已在压缩后被删除：按需从 zip 解包重建，再从归档（data/ads/archive/<gid>）恢复广告页
+                            const zipPath = path.join(config.get('downloadDir'), `${task.folder}.zip`);
+                            if (fs.existsSync(zipPath)) {
+                                fs.mkdirSync(dir, { recursive: true });
+                                try { extractImagesFromZip(zipPath, dir); } catch (e) { /* ignore */ }
+                            }
+                            const r = adfilter.restoreFromArchive(dir, task.gid, dataDir);
+                            restored = r.restored;
+                            failed = r.failed;
+                        }
+
+                        result.restored = restored;
+                        result.failed = failed;
+                        if (restored.length) {
+                            delete task.adsRemoved;
+                            task.adsRollback = { at: nowIso(), actions, restored: restored.length };
+                            if (task.adsScan) task.adsScan.rolledBackAt = nowIso();
+                            task.zipError = null;
+                        }
+                        // 学习：这本以后不再自动处理，避免每次重跑都误删
+                        try { new adfilter.AdLibrary(dataDir).whitelistGid(task.gid); } catch (e) { /* ignore */ }
+                    }
+
+                    if (actions.includes('rezip')) {
+                        if (!fs.existsSync(dir)) {
+                            sendJson(res, 400, { ok: false, error: `原目录不存在，无法重新压缩: ${task.folder}` });
+                            return;
+                        }
+                        const zipName = `${task.folder}.zip`;
+                        const zipPath = path.join(config.get('downloadDir'), zipName);
+                        try { if (fs.existsSync(zipPath)) fs.rmSync(zipPath, { force: true }); } catch (e) { /* ignore */ }
+                        const r = createZipFromDir(dir, zipPath);
+                        task.zipFile = zipName;
+                        task.zipBytes = r.bytes;
+                        result.rezip = { zip: zipName, bytes: r.bytes, entries: r.entries };
+                    }
+
+                    if (actions.includes('lrrReplace') && String(config.get('lrrUrl') || '').trim()) {
+                        const base = String(config.get('lrrUrl')).trim().replace(/\/+$/, '');
+                        const headers = {};
+                        const apiKey = String(config.get('lrrApiKey') || '').trim();
+                        if (apiKey) headers['Authorization'] = 'Bearer ' + Buffer.from(apiKey, 'utf8').toString('base64');
+
+                        const oldArcid = task.lrrUploaded && task.lrrUploaded.arcid;
+                        let deleted = null;
+                        if (oldArcid) {
+                            try {
+                                const dr = await fetch(`${base}/api/archive/${oldArcid}`, {
+                                    method: 'DELETE',
+                                    headers,
+                                    signal: AbortSignal.timeout(15000)
+                                });
+                                deleted = { arcid: oldArcid, status: dr.status, ok: dr.ok };
+                                if (dr.ok) logger.info(`已删除 LANraragi 错误版本 (arcid: ${oldArcid})`);
+                            } catch (e) {
+                                deleted = { arcid: oldArcid, error: e.message };
+                            }
+                        }
+
+                        const zipPath = path.join(config.get('downloadDir'), task.zipFile || `${task.folder}.zip`);
+                        let uploaded = null;
+                        if (fs.existsSync(zipPath)) {
+                            const r = await uploadToLanraragi(zipPath, task, config, logger);
+                            uploaded = { arcid: (r && (r.arcid || r.id)) || null };
+                            task.lrrUploaded = { arcid: uploaded.arcid, at: nowIso() };
+                        }
+                        result.lrr = { deleted, uploaded };
+                    }
+
+                    store.persist();
+                    sendJson(res, 200, Object.assign({ ok: true }, result));
+                } catch (e) {
+                    store.persist();
+                    sendJson(res, 500, { ok: false, error: e.message, partial: result });
+                }
+                return;
+            }
+
             // ---- Cookie 同步（油猴脚本自动上传浏览器 Cookie，解除 Cloudflare 403）----
             if (pathname === '/api/cookie' && method === 'POST') {
                 const body = await readBody(req);
@@ -484,7 +805,7 @@ function createHandler(ctx) {
                         if (ft && now - ft < 24 * 3600 * 1000) {
                             recentDone.push({ gid, title: t.title, finishedAt: t.finishedAt });
                         }
-                    } else if (t.status === 'queued' || t.status === 'downloading') {
+                    } else if (t.status === 'queued' || t.status === 'downloading' || t.status === 'finalizing') {
                         active.add(gid);
                     } else {
                         terminal.add(gid);

@@ -22,6 +22,8 @@
     const VIEW_META = {
         tasks: ['下载队列', '后台自动排队下载 · 完整性校验 · 超时重传 · 多 CDN 轮询'],
         history: ['历史下载记录', '所有历史下载 gid 数据 · 支持本地 JSON 备份 / 导入'],
+        ads: ['广告清理', '上传本地压缩包 → 自动识别末尾广告页 → 下载干净包（缓存 7 天）'],
+        'ads-library': ['广告图库', '已收集的汉化组广告图指纹 · 命中过的本子 · 一键屏蔽'],
         settings: ['下载设置', '间隔、并发、超时重传、WebP 转换与源站适配'],
         keys: ['API 密钥', '生成 / 吊销访问密钥，防止公网骚扰'],
         logs: ['运行日志', '服务实时运行状态'],
@@ -182,12 +184,14 @@
         if (view === 'settings') loadSettings();
         if (view === 'history') loadHistory();
         if (view === 'keys') loadKeys();
+        if (view === 'ads') loadAdsJobs();
+        if (view === 'ads-library') loadAdsLibrary();
         if (view === 'logs') { state.logSeq = 0; $('#log-list').innerHTML = ''; loadLogs(); }
     }
 
     /* ---------- 统计与任务渲染 ---------- */
     const STATUS_TEXT = {
-        queued: '排队中', downloading: '下载中', completed: '已完成',
+        queued: '排队中', downloading: '下载中', finalizing: '收尾中', completed: '已完成',
         completed_with_errors: '部分失败', failed: '失败', cancelled: '已取消'
     };
 
@@ -196,7 +200,10 @@
         // 统计数字直接显示在各过滤按钮右侧（按类别着色）
         $$('#task-filters .chip-btn').forEach(b => {
             const key = b.dataset.filter || 'total';
-            const n = c[key] || 0;
+            // 「下载中」计数把收尾中（压缩/上传）的任务也算进去，避免数字跳动
+            const n = key === 'downloading'
+                ? (c.downloading || 0) + (c.finalizing || 0)
+                : (c[key] || 0);
             const cls = key === 'total' ? 'all' : key;
             b.innerHTML = `${FILTER_LABELS[b.dataset.filter] || ''} <span class="chip-count c-${cls}${n ? '' : ' zero'}">${n}</span>`;
         });
@@ -208,7 +215,12 @@
         const list = $('#task-list');
         const order = { downloading: 0, queued: 1 };
         const filtered = state.tasks
-            .filter(t => !state.filter || t.status === state.filter)
+            .filter(t => {
+                if (!state.filter) return true;
+                if (t.status === state.filter) return true;
+                // 「下载中」过滤同时包含收尾中的任务（下载已完成、正在压缩/上传）
+                return state.filter === 'downloading' && t.status === 'finalizing';
+            })
             .sort((a, b) => {
                 const oa = order[a.status] === undefined ? 2 : order[a.status];
                 const ob = order[b.status] === undefined ? 2 : order[b.status];
@@ -243,6 +255,10 @@
                 actions.push(`<button class="btn small ghost" data-act="open" data-gid="${esc(t.gid)}">${isMetaErr ? '🌐 去 nHentai 补元数据' : '🌐 nHentai 页面'}</button>`);
                 actions.push(`<button class="btn small" data-act="retry" data-id="${t.id}">重试</button>`);
             }
+            if (t.adsRemoved) {
+                actions.push(`<button class="btn small ghost" data-act="ads-rollback" data-id="${t.id}" title="恢复被移除的广告页并重新压缩/重传">↩ 回滚广告</button>`);
+                actions.push(`<button class="btn small ghost" data-act="ads-redownload" data-id="${t.id}" title="删除记录并整本重新下载（识别错误时用）">🔄 重下</button>`);
+            }
             if (t.status !== 'downloading') actions.push(`<button class="btn small ghost" data-act="remove" data-id="${t.id}">删除</button>`);
 
             return `
@@ -256,6 +272,9 @@
                             ${t.downloadedBytes ? `<span>已下载 ${formatBytes(t.downloadedBytes)}</span>` : ''}
                             ${t.convertedToWebp ? '<span>WebP ✓</span>' : ''}
                             ${t.zipFile ? `<span>📦 ZIP ✓${t.zipBytes ? ' ' + formatBytes(t.zipBytes) : ''}${t.zipDeletedAfterLrr ? '（已上传 LRR，本地已删除）' : ''}</span>` : ''}
+                            ${t.adsRemoved ? `<span title="已自动移除，备份在 _ads/ 可回滚">🧹 已移除 ${t.adsRemoved} 页广告</span>` : ''}
+                            ${!t.adsRemoved && t.adsScan && t.adsScan.candidate && t.adsScan.candidate.length
+                                ? `<span title="detect 模式：仅标记未删除">🔍 疑似 ${t.adsScan.candidate.length} 页广告</span>` : ''}
                             ${t.startedAt ? `<span>开始 ${esc(fmtLocalTime(t.startedAt))}</span>` : ''}
                         </div>
                     </div>
@@ -316,6 +335,44 @@
 
     async function taskAction(act, id) {
         try {
+            if (act === 'ads-redownload') {
+                const t = state.tasks.find(x => x.id === id) || {};
+                const ok = await showConfirm({
+                    title: '回滚并整本重新下载', icon: '🔄', okText: '重新下载',
+                    message: `删除《${esc(t.title || t.gid || id)}》的现有记录与本地压缩包，并重新排队下载（含广告识别）。<br><span class="muted small">适用于识别错误需要彻底重来的情况；该本子会加入白名单</span>`
+                });
+                if (!ok) return;
+                try {
+                    const r = await api('/api/ads/rollback', {
+                        method: 'POST',
+                        body: { taskId: id, actions: ['redownload'] }
+                    });
+                    toast(r.redownload && r.redownload.added ? '已重新排队下载' : '该本已在队列中', 'ok');
+                    refreshAll();
+                } catch (e) {
+                    toast('重新下载失败：' + esc(e.message), 'err');
+                }
+                return;
+            }
+            if (act === 'ads-rollback') {
+                const t = state.tasks.find(x => x.id === id) || {};
+                const ok = await showConfirm({
+                    title: '回滚广告页移除', icon: '↩️', okText: '回滚',
+                    message: `恢复《${esc(t.title || t.gid || id)}》被移除的广告页，并重新压缩${t.lrrUploaded ? '、删除 LANraragi 旧版本并重传' : ''}。<br><span class="muted small">该本子会加入白名单，以后不再自动处理</span>`
+                });
+                if (!ok) return;
+                const r = await api('/api/ads/rollback', {
+                    method: 'POST',
+                    body: { taskId: id, actions: ['restore', 'rezip', 'lrrReplace'] }
+                });
+                const parts = [`已恢复 ${(r.restored || []).length} 页`];
+                if (r.rezip) parts.push(`重新压缩 ${r.rezip.entries} 条目`);
+                if (r.lrr && r.lrr.uploaded) parts.push('已重传 LANraragi');
+                else if (r.lrr && r.lrr.deleted) parts.push('已删除 LRR 旧版本');
+                toast(parts.join('，'), 'ok');
+                refreshAll();
+                return;
+            }
             if (act === 'cancel') await api('/api/tasks/' + id + '/cancel', { method: 'POST' });
             else if (act === 'retry') await api('/api/tasks/' + id + '/retry', { method: 'POST' });
             else if (act === 'remove') await api('/api/tasks/' + id, { method: 'DELETE' });
@@ -326,11 +383,167 @@
         }
     }
 
+    /* ---------- 广告清理（本地 zip 上传） ---------- */
+    async function apiUploadZip(file) {
+        const url = API_BASE + 'api/ads/jobs?name=' + encodeURIComponent(file.name || 'upload.zip');
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'X-API-Key': state.apiKey, 'Content-Type': 'application/zip' },
+            body: file
+        });
+        let data = {};
+        try { data = await res.json(); } catch (e) { /* 非 JSON */ }
+        if (res.status === 401) throw Object.assign(new Error(data.error || '密钥无效'), { auth: true });
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+    }
+
+    /** 需要 API Key 的图片/文件 → blob URL（供 <img> / 下载使用） */
+    async function authedBlobUrl(path) {
+        const res = await fetch(API_BASE + String(path).replace(/^\/+/, ''), {
+            headers: { 'X-API-Key': state.apiKey }
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return URL.createObjectURL(await res.blob());
+    }
+
+    async function downloadAuthed(path, filename) {
+        const url = await authedBlobUrl(path);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }
+
+    async function loadAdsJobs() {
+        try {
+            const d = await api('/api/ads/jobs');
+            const jobs = d.jobs || [];
+            const box = $('#ads-job-list');
+            if (!jobs.length) { box.innerHTML = '<div class="muted small">暂无任务</div>'; return; }
+            box.innerHTML = jobs.map(j => `
+                <div class="ads-job-row" data-job="${esc(j.id)}">
+                    <div style="min-width:0">
+                        <div class="task-title">${esc(j.name)}</div>
+                        <div class="muted small">
+                            ${j.pages} 页 · 疑似广告 ${(j.candidate || []).length} 页
+                            ${j.outEntries ? ` · 已生成 ${j.outEntries} 条目` : ''}
+                            · 过期 ${esc(fmtLocalTime(j.expiresAt))}
+                        </div>
+                    </div>
+                    <div class="task-actions">
+                        <button class="btn small" data-ads="open" data-id="${esc(j.id)}">查看</button>
+                        ${j.outFile ? `<button class="btn small primary" data-ads="download" data-id="${esc(j.id)}" data-name="${esc(j.name)}">⬇ 下载</button>` : ''}
+                        <button class="btn small ghost" data-ads="delete" data-id="${esc(j.id)}">删除</button>
+                    </div>
+                </div>`).join('');
+        } catch (e) {
+            toast('加载清理任务失败：' + esc(e.message), 'err');
+        }
+    }
+
+    async function openAdsJob(id) {
+        try {
+            const d = await api('/api/ads/jobs/' + encodeURIComponent(id));
+            const job = d.job;
+            const pages = job.scanPages || [];
+            const known = new Set(job.appliedPages || []);
+            const detail = $('#ads-job-detail');
+            detail.innerHTML = `
+                <div class="card-head-row" style="margin-top:12px;">
+                    <div style="min-width:0">
+                        <div class="task-title">${esc(job.name)}</div>
+                        <div class="muted small">${job.pages} 页 · 判定 ${esc(job.verdict)} · 窗口 ${job.windowSize} 页${job.reason ? ' · ' + esc(job.reason) : ''}</div>
+                    </div>
+                    <div class="task-actions">
+                        <button class="btn small primary" id="btn-ads-apply">应用勾选并生成</button>
+                        <button class="btn small" id="btn-ads-download">⬇ 下载干净包</button>
+                    </div>
+                </div>
+                <div class="ads-grid" id="ads-page-grid"></div>`;
+            const grid = $('#ads-page-grid');
+            grid.innerHTML = pages.map(p => `
+                <label class="ads-item ${p.selected ? 'is-ad' : ''}">
+                    <img class="ads-thumb" data-page="${p.n}" alt="p${p.n}">
+                    <div class="ads-meta">
+                        <span>p${p.n} · ${p.w}×${p.h}</span>
+                        <span class="${p.score >= 0.8 ? 'tag-ad' : 'muted'}">${Number(p.score).toFixed(2)}</span>
+                    </div>
+                    <label class="ads-check"><input type="checkbox" data-page="${p.n}" ${p.selected || known.has(p.n) ? 'checked' : ''}> 移除</label>
+                </label>`).join('') || '<div class="muted small">窗口内无可疑页（该本子可能没有广告）</div>';
+
+            for (const img of $$('#ads-page-grid .ads-thumb')) {
+                authedBlobUrl(`api/ads/jobs/${job.id}/page/${img.dataset.page}`)
+                    .then(url => { img.src = url; })
+                    .catch(() => { /* 单张失败忽略 */ });
+            }
+
+            $('#btn-ads-apply').onclick = async () => {
+                const chosen = $$('#ads-page-grid input[type=checkbox]').filter(c => c.checked).map(c => Number(c.dataset.page));
+                try {
+                    await api(`/api/ads/jobs/${job.id}/apply`, { method: 'POST', body: { pages: chosen } });
+                    toast(`已生成干净包（移除 ${chosen.length} 页）`, 'ok');
+                    openAdsJob(job.id);
+                    loadAdsJobs();
+                } catch (e) {
+                    toast('生成失败：' + esc(e.message), 'err');
+                }
+            };
+            $('#btn-ads-download').onclick = async () => {
+                try {
+                    await downloadAuthed(
+                        `api/ads/jobs/${job.id}/download?which=out`,
+                        String(job.name).replace(/\.zip$/i, '') + '_clean.zip'
+                    );
+                } catch (e) {
+                    toast('下载失败（可能还没生成）：' + esc(e.message), 'err');
+                }
+            };
+        } catch (e) {
+            toast('打开任务失败：' + esc(e.message), 'err');
+        }
+    }
+
+    async function loadAdsLibrary() {
+        try {
+            const d = await api('/api/ads/library');
+            const lib = d.library || {};
+            $('#ads-lib-summary').textContent = `指纹 ${lib.fingerprintCount || 0} 条 · 感知哈希 ${lib.phashCount || 0} 条 · 误判屏蔽 ${lib.blocklistCount || 0} 条 · 本子白名单 ${lib.whitelistCount || 0} 个`;
+            const grid = $('#ads-lib-grid');
+            const items = d.items || [];
+            if (!items.length) {
+                grid.innerHTML = '<div class="muted small">还没有收集到广告图（下载含广告的本子并移除广告后会自动积累指纹）</div>';
+                return;
+            }
+            grid.innerHTML = items.map(it => `
+                <div class="ads-item">
+                    <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="${esc(String(it.sha1).slice(0, 8))}">
+                    <div class="ads-meta">
+                        <span><code>${esc(String(it.sha1).slice(0, 10))}…</code></span>
+                        <span class="tag-ad">命中 ${it.hits}</span>
+                    </div>
+                    <div class="muted small">本子：${(it.gids || []).slice(0, 6).map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
+                    <button class="btn small ghost" data-block="${esc(it.sha1)}">🚫 屏蔽此图（今后不自动删）</button>
+                </div>`).join('');
+
+            for (const img of $$('#ads-lib-grid .ads-thumb')) {
+                authedBlobUrl(`api/ads/library/${img.dataset.sha1}/preview`)
+                    .then(url => { img.src = url; })
+                    .catch(() => { img.alt = '本地已过期'; });
+            }
+        } catch (e) {
+            toast('加载广告图库失败：' + esc(e.message), 'err');
+        }
+    }
+
     /* ---------- 设置 ---------- */
     const SETTINGS_FIELDS = ['downloadDir', 'requestIntervalMs', 'galleryIntervalMs', 'pageConcurrency',
         'timeoutMs', 'maxAttempts', 'retryDelayMs', 'repairRounds', 'webpQuality',
         'metaUrlTemplate', 'apiUrlTemplate', 'nhCookie', 'userAgent', 'lrrUrl', 'lrrApiKey', 'lrrCategory',
-        'lrrUploadIntervalMs',
+        'lrrUploadIntervalMs', 'adFilterMode', 'adFilterAdBackupDays',
         'oidcIssuer', 'oidcClientId', 'oidcClientSecret', 'oidcScopes', 'oidcRedirectUri', 'sessionTtlDays'];
 
     async function loadSettings() {
@@ -599,6 +812,71 @@
                 return;
             }
             taskAction(btn.dataset.act, btn.dataset.id);
+        });
+
+        // 广告清理（本地 zip 上传 → 预览 → 下载）
+        $('#btn-ads-upload').addEventListener('click', async () => {
+            const input = $('#ads-file');
+            const file = input.files && input.files[0];
+            if (!file) { toast('请先选择 zip 文件', 'err'); return; }
+            const st = $('#ads-job-status');
+            st.textContent = `正在上传并识别：${file.name}（${formatBytes(file.size)}）…`;
+            try {
+                const d = await apiUploadZip(file);
+                st.textContent = `✓ 已识别：${d.job.pages} 页，疑似广告 ${(d.job.candidate || []).length} 页`;
+                openAdsJob(d.job.id);
+                loadAdsJobs();
+            } catch (e) {
+                st.textContent = '';
+                toast('上传失败：' + esc(e.message), 'err');
+            }
+        });
+        $('#btn-ads-jobs-refresh').addEventListener('click', loadAdsJobs);
+        $('#btn-ads-lib-refresh').addEventListener('click', loadAdsLibrary);
+
+        $('#ads-job-list').addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-ads]');
+            if (!btn) return;
+            const id = btn.dataset.id;
+            if (btn.dataset.ads === 'open') { openAdsJob(id); return; }
+            if (btn.dataset.ads === 'download') {
+                try {
+                    await downloadAuthed(
+                        `api/ads/jobs/${id}/download?which=out`,
+                        String(btn.dataset.name || 'book').replace(/\.zip$/i, '') + '_clean.zip'
+                    );
+                } catch (err) { toast('下载失败：' + esc(err.message), 'err'); }
+                return;
+            }
+            if (btn.dataset.ads === 'delete') {
+                const ok = await showConfirm({
+                    title: '删除清理任务', icon: '🗑️', okText: '删除',
+                    message: '删除该任务及其服务器缓存？<br><span class="muted small">已下载到本地的干净包不受影响</span>'
+                });
+                if (!ok) return;
+                try {
+                    await api('/api/ads/jobs/' + id, { method: 'DELETE' });
+                    toast('已删除', 'ok');
+                    loadAdsJobs();
+                } catch (err) { toast('删除失败：' + esc(err.message), 'err'); }
+            }
+        });
+
+        // 广告图库：屏蔽误判的广告图
+        $('#ads-lib-grid').addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-block]');
+            if (!btn) return;
+            const sha1 = btn.dataset.block;
+            const ok = await showConfirm({
+                title: '屏蔽这张广告图', icon: '🚫', okText: '屏蔽',
+                message: '今后不会再自动删除这张图（用于纠正误判）。<br><span class="muted small">已被删错的本子，可在任务卡片点「↩ 回滚广告」恢复</span>'
+            });
+            if (!ok) return;
+            try {
+                await api('/api/ads/library/whitelist', { method: 'POST', body: { sha1 } });
+                toast('已屏蔽该图', 'ok');
+                loadAdsLibrary();
+            } catch (err) { toast('屏蔽失败：' + esc(err.message), 'err'); }
         });
 
         $('#btn-pause').addEventListener('click', async () => {

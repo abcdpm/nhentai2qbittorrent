@@ -42,6 +42,8 @@
         <nav class="nav">
             <button class="nav-item active" data-view="tasks">🗂️&nbsp; 下载队列</button>
             <button class="nav-item" data-view="history">📚&nbsp; 历史下载记录</button>
+            <button class="nav-item" data-view="ads">🧹&nbsp; 广告清理</button>
+            <button class="nav-item" data-view="ads-library">🖼️&nbsp; 广告图库</button>
             <button class="nav-item" data-view="settings">⚙️&nbsp; 下载设置</button>
             <button class="nav-item" data-view="keys">🔑&nbsp; API 密钥</button>
             <button class="nav-item" data-view="logs">📜&nbsp; 运行日志</button>
@@ -83,6 +85,41 @@
             </div>
             <div id="task-list" class="task-list"></div>
             <div id="task-pager" class="pager"></div>
+        </section>
+
+        <!-- 广告清理（本地上传 zip） -->
+        <section id="view-ads" class="view hidden">
+            <div class="card">
+                <div class="card-head-row">
+                    <h3>本地压缩包广告清理</h3>
+                    <div class="key-create" style="margin:0;">
+                        <input type="file" id="ads-file" accept=".zip,application/zip">
+                        <button id="btn-ads-upload" class="btn primary">⬆️ 上传并识别</button>
+                    </div>
+                </div>
+                <div class="muted small">上传 zip → 自动识别末尾广告页 → 勾选确认 → 生成干净压缩包下载（服务器缓存 <span id="ads-job-days">7</span> 天，过期自动清理）</div>
+                <div id="ads-job-status" class="muted small"></div>
+                <div id="ads-job-detail"></div>
+            </div>
+            <div class="card">
+                <div class="card-head-row">
+                    <h3>最近的清理任务</h3>
+                    <button id="btn-ads-jobs-refresh" class="btn">🔄 刷新</button>
+                </div>
+                <div id="ads-job-list" class="ads-job-list muted small">暂无任务</div>
+            </div>
+        </section>
+
+        <!-- 广告图库 -->
+        <section id="view-ads-library" class="view hidden">
+            <div class="card">
+                <div class="card-head-row">
+                    <h3>广告图库（跨本复用的汉化组广告图）</h3>
+                    <button id="btn-ads-lib-refresh" class="btn">🔄 刷新</button>
+                </div>
+                <div class="muted small" id="ads-lib-summary"></div>
+                <div class="ads-grid" id="ads-lib-grid"></div>
+            </div>
         </section>
 
         <!-- 历史下载记录 -->
@@ -137,6 +174,17 @@
                     <div class="form-grid">
                         <label class="field check"><input type="checkbox" id="set-zipAfterVerify"><span>校验通过后压缩为 zip（名称同样以 [id] 结尾，可直接导入 LANraragi）</span></label>
                         <label class="field check"><input type="checkbox" id="set-keepFolderAfterZip"><span>压缩后保留原图片文件夹（默认删除，仅保留 zip）</span></label>
+                    </div>
+                    <h3>广告页清理（汉化组末尾的招募/推广页）</h3>
+                    <div class="form-grid">
+                        <label class="field"><span>识别与处理模式</span>
+                            <select id="set-adFilterMode">
+                                <option value="auto">auto：自动移除（移入 _ads/，可回滚）</option>
+                                <option value="detect">detect：仅标记不删除</option>
+                                <option value="off">off：关闭广告识别</option>
+                            </select>
+                        </label>
+                        <label class="field"><span>_ads 备份保留天数（便于回滚）</span><input type="number" id="set-adFilterAdBackupDays" min="1" step="1" placeholder="14"></label>
                     </div>
                     <h3>LANraragi 联动（压缩后自动上传）</h3>
                     <div class="form-grid">
