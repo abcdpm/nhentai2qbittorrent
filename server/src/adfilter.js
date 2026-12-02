@@ -74,7 +74,22 @@ function parseSize(buf) {
         }
     }
 
-    // AVIF/HEIF 等：M1 不解析尺寸（w=0 表示"未知"，不参与尺寸判定）
+    // AVIF/HEIF：ftyp + meta/iprp/ipco/ispe（ispe payload: version/flags 4B + width 4B + height 4B）
+    if (buf.length > 32 && buf.slice(4, 8).toString('latin1') === 'ftyp') {
+        const idx = buf.indexOf('ispe', 0, 'latin1');
+        if (idx > 0 && idx + 16 <= buf.length) {
+            return { type: 'avif', w: buf.readUInt32BE(idx + 8), h: buf.readUInt32BE(idx + 12) };
+        }
+        return { type: 'avif', w: 0, h: 0 };
+    }
+
+    // BMP：BITMAPINFOHEADER 里宽高为 32-bit 小端（高度可能为负表示自上而下）
+    if (buf[0] === 0x42 && buf[1] === 0x4D && buf.length > 26) {
+        const w = Math.abs(buf.readInt32LE(18));
+        const h = Math.abs(buf.readInt32LE(22));
+        if (w > 0 && h > 0) return { type: 'bmp', w, h };
+    }
+
     return { type: 'other', w: 0, h: 0 };
 }
 
@@ -442,10 +457,23 @@ function listPageFiles(dir) {
         });
 }
 
-/** 探测单页：尺寸/格式/字节/Bpp（只读文件头） */
+/** 探测单页：尺寸/格式/字节/Bpp（只读文件头；大 EXIF 的 JPEG 会回退读更大窗口） */
 function probePage(dir, file, index) {
-    const { buf, size } = readHead(path.join(dir, file));
-    const s = parseSize(buf);
+    const full = path.join(dir, file);
+    const first = readHead(full);
+    let size = first.size;
+    let s = parseSize(first.buf);
+
+    // JPEG 的 SOF 段可能被 EXIF/APP 段推到 64KB 之后（大缩略图）→ 回退读 1MB 再试一次
+    if (s.w === 0 && s.type === 'jpg') {
+        const retry = readHead(full, 1024 * 1024);
+        const s2 = parseSize(retry.buf);
+        if (s2.w > 0) {
+            s = s2;
+            size = retry.size || size;
+        }
+    }
+
     return {
         n: parseInt(file, 10) || index,
         file,

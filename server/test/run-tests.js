@@ -2517,6 +2517,67 @@ test('API：/api/ads/fetch-previews 按广告页码从 CDN 重抓预览图（zip
 });
 
 
+test('尺寸解析鲁棒性：大 EXIF 的 JPEG 回退读取、AVIF/BMP 也能取到尺寸', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-fmt-'));
+    try {
+        // 1) BMP（构造合法头：宽 800 / 高 1200）
+        const bmp = Buffer.alloc(54);
+        bmp.write('BM', 0, 'latin1');
+        bmp.writeUInt32LE(54, 2);
+        bmp.writeUInt32LE(54, 10);
+        bmp.writeInt32LE(800, 18);
+        bmp.writeInt32LE(1200, 22);
+        fs.writeFileSync(path.join(dir, '1.bmp'), bmp);
+        const s1 = adfilter.parseSize(bmp);
+        assert.strictEqual(s1.type, 'bmp');
+        assert.strictEqual(s1.w, 800);
+        assert.strictEqual(s1.h, 1200);
+
+        // 2) 大 EXIF 的 JPEG：SOF 被两段共 80KB 的 APP1 推到 64KB 之后
+        const mkApp1 = (n) => {
+            const s = Buffer.alloc(n + 4);
+            s.writeUInt16BE(0xFFE1, 0);
+            s.writeUInt16BE(n + 2, 2);
+            s.fill(0x20, 4);
+            return s;
+        };
+        const sof = Buffer.alloc(19);
+        sof.writeUInt16BE(0xFFC0, 0);
+        sof.writeUInt16BE(17, 2);
+        sof[4] = 8;
+        sof.writeUInt16BE(1200, 5);   // height
+        sof.writeUInt16BE(900, 7);    // width
+        sof[9] = 3;
+        const bigJpg = Buffer.concat([
+            Buffer.from([0xFF, 0xD8]), mkApp1(40000), mkApp1(40000), sof, Buffer.from([0xFF, 0xD9])
+        ]);
+        fs.writeFileSync(path.join(dir, '2.jpg'), bigJpg);
+        assert.strictEqual(adfilter.parseSize(bigJpg.slice(0, 64 * 1024)).w, 0, '前 64KB 应解析不到（验证回退路径）');
+        const p2 = adfilter.probePage(dir, '2.jpg', 2);
+        assert.strictEqual(p2.w, 900, 'probePage 应回退读更大窗口并取到宽度');
+        assert.strictEqual(p2.h, 1200);
+
+        // 3) AVIF（本机 sharp 支持时生成真实文件）
+        let avif = null;
+        try {
+            avif = await require('sharp')({
+                create: { width: 640, height: 960, channels: 3, background: '#334455' }
+            }).avif().toBuffer();
+        } catch (e) {
+            avif = null;
+        }
+        if (avif) {
+            const s3 = adfilter.parseSize(avif);
+            assert.strictEqual(s3.type, 'avif');
+            assert.strictEqual(s3.w, 640);
+            assert.strictEqual(s3.h, 960);
+        }
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+
 /**************************************************************************
  * 运行器
  *************************************************************************/
