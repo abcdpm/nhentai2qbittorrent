@@ -14,7 +14,7 @@ const { Logger } = require('../src/logger');
 const { KeyStore } = require('../src/keys');
 const { TaskStore } = require('../src/store');
 const { Downloader, magicBlob, sniffMagic, lrrUploadIntervalMs, withLrrThrottle } = require('../src/downloader');
-const { QueueManager } = require('../src/queue');
+const { QueueManager, FinalizeWorker } = require('../src/queue');
 const { createHandler } = require('../src/api');
 const { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta } = require('../src/nhentai');
 const { galleryFolderName, sanitizeFileName } = require('../src/util');
@@ -22,6 +22,8 @@ const { readZipEntries, extractZipEntry, crc32, numericNameCompare, createZipFro
 const { StateStore } = require('../src/state');
 const { FolderJanitor } = require('../src/janitor');
 const { AuthManager } = require('../src/auth');
+const adfilter = require('../src/adfilter');
+const { AdsJobManager } = require('../src/adsjobs');
 
 /**************************************************************************
  * mock 源站：/g/:gid/ 详情页 + /:cdn/galleries/:media/:file 图片
@@ -125,7 +127,7 @@ function createMockSite(galleries) {
             if (action === '429') { res.writeHead(429, { 'Retry-After': '1' }); res.end('rate'); return; }
             if (action === 'jpeg') {
                 // 后缀错位场景：URL 是 .png 但实际内容是 JPEG（nhentai 真实存在的老文件）
-                const buf = magicBlob('jpg', Buffer.alloc(300, 7));
+                const buf = imgCache.jpg || magicBlob('jpg', Buffer.alloc(300, 7));
                 res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': buf.length });
                 res.end(buf);
                 return;
@@ -138,7 +140,7 @@ function createMockSite(galleries) {
                 return;
             }
             const ext = (file.match(/\.[a-z0-9]+$/i) || ['.bin'])[0].slice(1);
-            const buf = magicBlob(ext, Buffer.alloc(300, 7));
+            const buf = imgCache[ext] || magicBlob(ext, Buffer.alloc(300, 7));
             res.writeHead(200, { 'Content-Type': 'image/' + ext, 'Content-Length': buf.length });
             res.end(buf);
             return;
@@ -147,8 +149,29 @@ function createMockSite(galleries) {
         res.writeHead(404); res.end('not found');
     });
 
+    const sharpMod = (() => { try { return require('sharp'); } catch (e) { return null; } })();
+    const imgCache = {};
+
+    /**
+     * sharp 可用时用真实合法图片响应（否则 WebP 转换测试会因"合成头不合法"而失败）；
+     * 不可用时继续用 magicBlob（覆盖降级路径）。
+     */
+    async function ensureImages() {
+        if (!sharpMod) return;
+        const base = { width: 200, height: 300, channels: 3 };
+        try {
+            imgCache.jpg = await sharpMod({ create: Object.assign({ background: '#8899aa' }, base) }).jpeg({ quality: 80 }).toBuffer();
+            imgCache.png = await sharpMod({ create: Object.assign({ background: '#8899aa' }, base) }).png().toBuffer();
+            imgCache.webp = await sharpMod({ create: Object.assign({ background: '#8899aa' }, base) }).webp().toBuffer();
+            imgCache.gif = await sharpMod({ create: Object.assign({ background: '#445566' }, base) }).gif().toBuffer();
+        } catch (e) {
+            // 某些平台的 sharp 未编译 gif 输出 → 该格式继续用 magicBlob
+        }
+    }
+
     return new Promise(resolve => {
-        server.listen(0, '127.0.0.1', () => {
+        server.listen(0, '127.0.0.1', async () => {
+            await ensureImages();
             const port = server.address().port;
             resolve({
                 port,
@@ -1698,6 +1721,649 @@ test('Web 界面与静态资源可访问（无需密钥）', async () => {
         mock.close();
     }
 });
+
+/**************************************************************************
+/**************************************************************************
+ * 广告页识别（零依赖层：尺寸/格式解析 + 维度门控 + 连片判定 + 回滚）
+ **************************************************************************/
+/** 生成"文件头合法"的图片（只要求尺寸可被解析，不要求可解码） */
+function makeImageFile(file, w, h, type, seed) {
+    const t = String(type || 'png').toLowerCase();
+    let buf;
+    if (t === 'png') {
+        const chunk = (ty, data) => {
+            const len = Buffer.alloc(4);
+            len.writeUInt32BE(data.length);
+            const tyBuf = Buffer.from(ty, 'latin1');
+            const crc = Buffer.alloc(4);
+            crc.writeUInt32BE(crc32(Buffer.concat([tyBuf, data])) >>> 0);
+            return Buffer.concat([len, tyBuf, data, crc]);
+        };
+        const ihdr = Buffer.alloc(13);
+        ihdr.writeUInt32BE(w, 0);
+        ihdr.writeUInt32BE(h, 4);
+        ihdr[8] = 8;
+        ihdr[9] = 2;
+        const row = w * 3 + 1;
+        const raw = Buffer.alloc(row * h);
+        const idat = require('zlib').deflateSync(raw, { level: 9 });
+        buf = Buffer.concat([
+            Buffer.from('89504e470d0a1a0a', 'hex'),
+            chunk('IHDR', ihdr),
+            chunk('IDAT', idat),
+            chunk('IEND', Buffer.alloc(0))
+        ]);
+    } else if (t === 'gif') {
+        buf = Buffer.alloc(32);
+        buf.write('GIF89a', 0, 'latin1');
+        buf.writeUInt16LE(w, 6);
+        buf.writeUInt16LE(h, 8);
+        buf[13] = 0x3B;
+    } else if (t === 'jpg') {
+        const sof = Buffer.alloc(19);
+        sof.writeUInt16BE(0xFFC0, 0);
+        sof.writeUInt16BE(17, 2);
+        sof[4] = 8;
+        sof.writeUInt16BE(h, 5);
+        sof.writeUInt16BE(w, 7);
+        sof[9] = 3;
+        buf = Buffer.concat([Buffer.from([0xFF, 0xD8]), sof, Buffer.from([0xFF, 0xD9])]);
+    } else if (t === 'webp') {
+        const bits = ((w - 1) & 0x3FFF) | (((h - 1) & 0x3FFF) << 14);
+        const body = Buffer.alloc(5);
+        body[0] = 0x2F;
+        body.writeUInt32LE(bits >>> 0, 1);
+        const chunkHdr = Buffer.alloc(8);
+        chunkHdr.write('VP8L', 0, 'latin1');
+        chunkHdr.writeUInt32LE(body.length, 4);
+        const payload = Buffer.concat([chunkHdr, body]);
+        const riff = Buffer.alloc(12);
+        riff.write('RIFF', 0, 'latin1');
+        riff.writeUInt32LE(payload.length + 4, 4);
+        riff.write('WEBP', 8, 'latin1');
+        buf = Buffer.concat([riff, payload]);
+    } else {
+        buf = Buffer.alloc(16);
+    }
+    // 追加种子字节：让相同尺寸的不同页拥有不同 sha1（尺寸解析不受尾部填充影响）
+    if (seed !== undefined && seed !== null) buf = Buffer.concat([buf, Buffer.from(`#${seed}`)]);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, buf);
+    return file;
+}
+
+/** 按尺寸序列建一个临时本子目录，返回 { dir, pages } */
+function buildAdSample(dir, spec) {
+    spec.forEach((p, i) => makeImageFile(path.join(dir, `${i + 1}.${p[2] || 'png'}`), p[0], p[1], p[2] || 'png', i + 1));
+    const files = adfilter.listPageFiles(dir);
+    return files.map((f, i) => adfilter.probePage(dir, f, i + 1));
+}
+
+test('广告页识别：脱敏尺寸档案回归（三份真实样例的尺寸序列）', () => {
+    const fixturePath = path.join(__dirname, 'fixtures', 'ads', 'size-profiles.json');
+    const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 3, '脱敏档案应至少含 3 份尺寸序列');
+    for (const prof of fixture.profiles) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-prof-'));
+        try {
+            const pages = buildAdSample(dir, prof.pages);
+            assert.strictEqual(pages.length, prof.n, `${prof.id}: 应生成 ${prof.n} 页`);
+            const r = adfilter.scanPages({ gid: prof.id, pages, opts: { mode: 'detect', hasAdsTag: true } });
+            assert.deepStrictEqual(r.removed, prof.expectRemove,
+                `${prof.id}: 应精确移除 ${prof.expectRemove.join(',')}，实际 ${r.removed.join(',') || '无'}`);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('广告页识别：页数过少不扫描（护栏）', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-short-'));
+    try {
+        const pages = buildAdSample(dir, [
+            [1280, 1800], [1280, 1800], [1280, 1800], [1280, 1800], [800, 600]
+        ]);
+        const r = adfilter.scanPages({ gid: '1', pages, opts: { mode: 'detect', hasAdsTag: true } });
+        assert.strictEqual(r.verdict, 'skip', '少于 8 页应跳过');
+        assert.ok(/少于/.test(r.reason || ''), '应说明原因');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('广告页识别：删除后剩余页数不足则放弃（保底护栏）', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-keep-'));
+    try {
+        const spec = [];
+        for (let i = 0; i < 4; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 8; i++) spec.push([800, 1100]);
+        const pages = buildAdSample(dir, spec);
+        const r = adfilter.scanPages({ gid: '1', pages, opts: { mode: 'detect', hasAdsTag: true } });
+        assert.strictEqual(r.verdict, 'skip', '删 8 页只剩 4 页，应放弃');
+        assert.deepStrictEqual(r.removed, [], '不得返回待删页');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('广告页识别：动态窗口扩展（末尾广告多于初始 8 页）', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-expand-'));
+    try {
+        const spec = [];
+        for (let i = 0; i < 12; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 8; i++) spec.push([900, 1200]);
+        const pages = buildAdSample(dir, spec);
+        const r = adfilter.scanPages({ gid: '1', pages, opts: { mode: 'detect', hasAdsTag: true } });
+        assert.deepStrictEqual(r.removed, [13, 14, 15, 16, 17, 18, 19, 20], '应命中末尾 8 页');
+        assert.ok(r.windowSize >= 10, `窗口应从 8 动态扩展到 10（实际 ${r.windowSize}）`);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('广告页识别：detect 只标记不动文件；auto 移入 _ads 且可回滚', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-data-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-run-'));
+    try {
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 3; i++) spec.push([820, 1160]);
+        buildAdSample(dir, spec);
+        const task = { id: 't1', gid: '111', meta: { hasAdsTag: true } };
+        const mkCfg = (mode) => ({
+            file: path.join(dataDir, 'config.json'),
+            get: (k) => (k === 'adFilterMode' ? mode : undefined)
+        });
+
+        const d = await adfilter.run({ dir, task, cfg: mkCfg('detect'), dataDir });
+        assert.deepStrictEqual(d.candidate, [11, 12, 13], 'detect 应给出候选页');
+        assert.deepStrictEqual(d.removed, [], 'detect 不得删除');
+        assert.ok(fs.existsSync(path.join(dir, '13.png')), 'detect 模式文件必须原样保留');
+
+        const a = await adfilter.run({ dir, task, cfg: mkCfg('auto'), dataDir });
+        assert.deepStrictEqual(a.removed, [11, 12, 13], 'auto 应移除 3 页');
+        assert.ok(!fs.existsSync(path.join(dir, '13.png')), '主目录不应再有被移除的页');
+        assert.ok(fs.existsSync(path.join(dir, adfilter.ADS_DIR, '13.png')), '被移除页应备份在 _ads/');
+
+        const rr = adfilter.restoreFromAds(dir);
+        assert.strictEqual(rr.restored.length, 3, '回滚应恢复 3 页');
+        assert.ok(fs.existsSync(path.join(dir, '13.png')), '回滚后页面应回到主目录');
+        assert.ok(!fs.existsSync(path.join(dir, adfilter.ADS_DIR)), '_ads 目录清空后应删除');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('广告页识别：指纹库命中可删除尺寸正常的重复广告页', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-lib-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-libbook-'));
+    try {
+        buildAdSample(dir, Array.from({ length: 20 }, () => [1280, 1800]));
+        const sha1 = adfilter.sha1File(path.join(dir, '20.png'));
+        const lib = new adfilter.AdLibrary(dataDir);
+        lib.addHit(sha1, '9999', 20);     // 模拟"另一本里已确认的广告图"
+        lib.save();
+
+        const cfg = { file: path.join(dataDir, 'config.json'), get: (k) => (k === 'adFilterMode' ? 'auto' : undefined) };
+        const r = await adfilter.run({
+            dir,
+            task: { id: 't', gid: '2002', meta: { hasAdsTag: true } },
+            cfg,
+            dataDir
+        });
+        assert.deepStrictEqual(r.removed, [20], 'sha1 命中应删除最后一页（即使尺寸与正文一致）');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('广告页识别：gid 白名单跳过扫描', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-wl-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-wlbook-'));
+    try {
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 2; i++) spec.push([880, 1240]);
+        buildAdSample(dir, spec);
+
+        new adfilter.AdLibrary(dataDir).whitelistGid('3003');
+        const cfg = { file: path.join(dataDir, 'config.json'), get: (k) => (k === 'adFilterMode' ? 'auto' : undefined) };
+        const r = await adfilter.run({
+            dir,
+            task: { id: 't', gid: '3003', meta: { hasAdsTag: true } },
+            cfg,
+            dataDir
+        });
+        assert.strictEqual(r.verdict, 'skip', '白名单 gid 应跳过');
+        assert.deepStrictEqual(r.removed, [], '白名单不得删除任何页');
+        assert.ok(fs.existsSync(path.join(dir, '12.png')), '文件应原样保留');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('广告页移除后重新压缩：zip 不含 _ads 目录且条目数正确', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-zip-'));
+    try {
+        const dir = path.join(root, 'book');
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 2; i++) spec.push([880, 1240]);
+        buildAdSample(dir, spec);
+        assert.ok(adfilter.moveToAds(dir, '12.png'), '移动最后一页应成功');
+
+        const zipPath = path.join(root, 'out.zip');
+        const r = createZipFromDir(dir, zipPath);
+        assert.strictEqual(r.entries, 11, '压缩包应含 11 个条目（12 页 − 1 页广告）');
+        const dumped = JSON.stringify(readZipEntries(zipPath));
+        assert.ok(!dumped.includes('_ads'), '压缩包不得包含 _ads 备份目录');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('广告页备份 TTL：过期 _ads 文件被清理，主目录页面不受影响', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-ttl-'));
+    try {
+        const book = path.join(root, 'book [111]');
+        const adsDir = path.join(book, '_ads');
+        fs.mkdirSync(adsDir, { recursive: true });
+        fs.writeFileSync(path.join(adsDir, 'old.png'), 'x');
+        fs.writeFileSync(path.join(book, '1.png'), 'keep');
+        const old = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+        fs.utimesSync(path.join(adsDir, 'old.png'), old, old);
+
+        const janitor = new FolderJanitor({ dataDir: root, downloadDir: root, logger: new Logger(10) });
+        await janitor._tick();
+        assert.ok(!fs.existsSync(path.join(adsDir, 'old.png')), '超过保留天数的广告页备份应被清理');
+        assert.ok(fs.existsSync(path.join(book, '1.png')), '主目录页面绝不能被清理');
+        assert.ok(!fs.existsSync(adsDir), '_ads 清空后应删除该目录');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('API：/api/ads/scan（dry-run）与 /api/ads/rollback（恢复+重压缩）', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const folder = 'book [888]';
+    try {
+        const dir = path.join(env.config.get('downloadDir'), folder);
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 3; i++) spec.push([820, 1160]);
+        buildAdSample(dir, spec);
+        const task = {
+            id: 'ads-api', gid: '888', title: 'book', folder, status: 'completed',
+            pages: [], total: 13, done: 13, failed: 0, meta: { hasAdsTag: true },
+            createdAt: new Date().toISOString()
+        };
+        env.store.add(task);
+        env.config.data.adFilterMode = 'detect';
+
+        const unauth = await fetch(base + '/api/ads/scan', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ taskId: task.id })
+        });
+        assert.ok([401, 403].includes(unauth.status), `未带密钥应被拒绝（实际 ${unauth.status}）`);
+
+        const scan = await fetch(base + '/api/ads/scan', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ taskId: task.id })
+        });
+        const sd = await scan.json();
+        assert.strictEqual(scan.status, 200, JSON.stringify(sd));
+        assert.deepStrictEqual(sd.candidate, [11, 12, 13], 'scan 应返回候选广告页');
+        assert.ok(fs.existsSync(path.join(dir, '13.png')), 'dry-run 不得改动文件');
+
+        // 模拟 auto 已移除（直接移动），再走回滚接口
+        for (const n of [11, 12, 13]) assert.ok(adfilter.moveToAds(dir, `${n}.png`));
+        task.adsRemoved = 3;
+        env.config.data.lrrUrl = '';
+
+        const rb = await fetch(base + '/api/ads/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ taskId: task.id, actions: ['restore', 'rezip'] })
+        });
+        const rd = await rb.json();
+        assert.strictEqual(rb.status, 200, JSON.stringify(rd));
+        assert.strictEqual(rd.restored.length, 3, '应恢复 3 页');
+        assert.ok(rd.rezip && rd.rezip.entries === 13, `重压缩应含 13 条目（实际 ${rd.rezip && rd.rezip.entries}）`);
+        assert.ok(!task.adsRemoved, '回滚后应清除 adsRemoved');
+        assert.ok(fs.existsSync(path.join(dir, '13.png')), '页面应恢复到主目录');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
+test('收尾 worker：push 立即返回（不阻塞下载）且串行执行', async () => {
+    const order = [];
+    const downloader = {
+        async finalizeTask(t) {
+            order.push('start:' + t.gid);
+            await new Promise(r => setTimeout(r, 80));
+            order.push('end:' + t.gid);
+        }
+    };
+    const store = { persist() {} };
+    const worker = new FinalizeWorker(downloader, store, null);
+    const t1 = { gid: 'a' };
+    const t2 = { gid: 'b' };
+
+    const t0 = Date.now();
+    worker.push(t1, { ok: true, done: 1, failed: 0, total: 1 });
+    worker.push(t2, { ok: true, done: 1, failed: 0, total: 1 });
+    assert.ok(Date.now() - t0 < 40, 'push 必须立即返回（收尾在后台跑，不阻塞下载队列）');
+    assert.strictEqual(t1.status, undefined, 'push 后任务状态由 worker 异步写入');
+
+    await worker.drain();
+    assert.strictEqual(t1.status, 'completed', '收尾完成后应置为 completed');
+    assert.strictEqual(t2.status, 'completed');
+    assert.deepStrictEqual(order, ['start:a', 'end:a', 'start:b', 'end:b'], '收尾必须串行（避免同时压缩/上传抢 IO）');
+    assert.strictEqual(t1.finishedAt !== undefined, true, '收尾应写入 finishedAt');
+});
+
+
+test('广告清理任务（本地上传）：扫描候选 → 应用生成干净 zip', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-jobs-'));
+    try {
+        const srcDir = path.join(root, 'src');
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 3; i++) spec.push([820, 1160]);
+        buildAdSample(srcDir, spec);
+        const zipPath = path.join(root, 'book.zip');
+        createZipFromDir(srcDir, zipPath);
+        const buf = fs.readFileSync(zipPath);
+
+        const mgr = new AdsJobManager({ dataDir: path.join(root, 'data'), cacheDays: 7 });
+        const job = await mgr.create({ name: 'book.zip', buf });
+        assert.strictEqual(job.pages, 13, '应解出 13 页');
+        assert.deepStrictEqual(job.candidate, [11, 12, 13], '应识别末尾 3 页为广告候选');
+
+        const applied = mgr.apply(job.id, null);       // 不传 pages → 用候选
+        assert.deepStrictEqual(applied.appliedPages, [11, 12, 13]);
+        assert.strictEqual(applied.outEntries, 10, '干净 zip 应含 10 个条目');
+
+        const outFile = mgr.filePath(job.id, 'out');
+        assert.ok(outFile && fs.existsSync(outFile), '应生成 out.zip');
+        assert.strictEqual(readZipEntries(outFile).length, 10, '下载包条目数应为 10');
+        assert.ok(mgr.pagePath(job.id, 11), '预览应能取到第 11 页原图');
+        assert.strictEqual(mgr.cleanupExpired(), 0, '未过期不应被清理');
+
+        mgr.remove(job.id);
+        assert.ok(!fs.existsSync(path.join(root, 'data', 'ads', 'jobs', job.id)), '删除任务应移除目录');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+
+test('感知哈希：汉明距离、指纹库匹配与持久化（sharp 缺失时安全降级）', async () => {
+    const visuals = require('../src/visuals');
+    assert.strictEqual(visuals.hamming('0000000000000000', '0000000000000000'), 0);
+    assert.strictEqual(visuals.hamming('0000000000000000', '0000000000000001'), 1);
+    assert.strictEqual(visuals.hamming('ffffffffffffffff', '0000000000000000'), 64);
+    assert.strictEqual(visuals.hamming('bad', '0000000000000000'), 64, '非法哈希应返回最大距离');
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-phash-'));
+    try {
+        const lib = new adfilter.AdLibrary(root);
+        lib.addPhashHit('00000000000000ff', '1001');
+        lib.addPhashHit('0000000000000002', '1002');   // 与第一条距离 > 4 → 新建条目
+        assert.strictEqual(lib.data.phash.length, 2, '距离大于合并阈值时应新建条目');
+
+        const hit = lib.matchPhash('00000000000000fe', 8);   // 距离 1 → 命中
+        assert.ok(hit && hit.gids.includes('1001'), '应命中已收录广告图并记录 gid');
+        assert.strictEqual(lib.matchPhash('ffffffffffffffff', 8), null, '距离过大不应命中');
+        assert.strictEqual(lib.summary().phashCount, 2);
+        lib.save();
+
+        const lib2 = new adfilter.AdLibrary(root);
+        assert.ok(lib2.matchPhash('00000000000000fe', 8), '持久化后仍应命中');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+
+    if (!visuals.available()) {
+        assert.strictEqual(await visuals.dHash(__filename), null, '未安装 sharp 时 dHash 必须安全返回 null');
+        assert.strictEqual(visuals.qrAvailable(), false);
+    }
+});
+
+test('广告判定：phash 库命中可删除"尺寸正常"的重复广告页', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-phashbook-'));
+    try {
+        buildAdSample(dir, Array.from({ length: 20 }, () => [1280, 1800]));
+        const files = adfilter.listPageFiles(dir);
+        const pages = files.map((f, i) => {
+            const p = adfilter.probePage(dir, f, i + 1);
+            if (i === 19) p.libHit = 'phash';     // 模拟 sharp 已算出并命中指纹库
+            return p;
+        });
+        const r = adfilter.scanPages({ gid: '9', pages, opts: { mode: 'detect', hasAdsTag: true } });
+        assert.deepStrictEqual(r.removed, [20], 'phash 命中应判定最后一页为广告');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('API：/api/ads/rollback 的 redownload 动作（删记录 + 重新入队）', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads2');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        env.store.add({
+            id: 'rd1', gid: '123001', title: 'T', folder: 'T [123001]', status: 'completed',
+            pages: [], done: 3, failed: 0, total: 3, adsRemoved: 2, createdAt: new Date().toISOString()
+        });
+        const res = await fetch(base + '/api/ads/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ taskId: 'rd1', actions: ['redownload'] })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.redownload.added, 1, '应重新入队 1 本');
+        assert.ok(!env.store.get('rd1'), '旧任务记录应被删除');
+        const fresh = env.store.findByGid('123001');
+        assert.strictEqual(fresh.length, 1, '应有新的排队任务');
+        assert.strictEqual(fresh[0].status, 'queued');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
+test('广告页归档：压缩删文件夹前归档 _ads，目录已删也能从归档回滚', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-archive-'));
+    try {
+        const dataDir = path.join(root, 'data');
+        const dir = path.join(root, 'book [777]');
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 2; i++) spec.push([820, 1160]);
+        buildAdSample(dir, spec);
+        assert.ok(adfilter.moveToAds(dir, '11.png') && adfilter.moveToAds(dir, '12.png'));
+
+        const arch = adfilter.archiveAds(dir, '777', dataDir);
+        assert.strictEqual(arch.moved.length, 2, '应归档 2 页广告');
+        assert.ok(!fs.existsSync(path.join(dir, adfilter.ADS_DIR)), '_ads 清空后应删除');
+
+        fs.rmSync(dir, { recursive: true, force: true });     // 模拟压缩后删掉整个本子目录
+        assert.ok(!fs.existsSync(dir));
+
+        const r = adfilter.restoreFromArchive(dir, '777', dataDir);
+        assert.strictEqual(r.restored.length, 2, '应从归档恢复 2 页');
+        assert.ok(fs.existsSync(path.join(dir, '11.png')) && fs.existsSync(path.join(dir, '12.png')));
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('janitor：data/ads/archive 里的过期归档同样按 TTL 清理', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-arch-ttl-'));
+    try {
+        const gidDir = path.join(root, 'ads', 'archive', '123');
+        fs.mkdirSync(gidDir, { recursive: true });
+        fs.writeFileSync(path.join(gidDir, 'old.png'), 'x');
+        const old = new Date(Date.now() - 20 * 24 * 3600 * 1000);
+        fs.utimesSync(path.join(gidDir, 'old.png'), old, old);
+
+        const janitor = new FolderJanitor({ dataDir: root, downloadDir: root, logger: new Logger(10) });
+        await janitor._tick();
+        assert.ok(!fs.existsSync(path.join(gidDir, 'old.png')), '过期归档应被清理');
+        assert.ok(!fs.existsSync(gidDir), '空归档目录应删除');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('API 回滚：目录已删时自动从 zip 重建 + 归档恢复广告页并重压缩', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads3');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const folder = 'book [889]';
+    try {
+        const dl = env.config.get('downloadDir');
+        const dir = path.join(dl, folder);
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 2; i++) spec.push([820, 1160]);
+        buildAdSample(dir, spec);
+
+        for (const n of [11, 12]) assert.ok(adfilter.moveToAds(dir, `${n}.png`));
+        adfilter.archiveAds(dir, '889', env.tmp);              // 归档（模拟压缩前的动作）
+        createZipFromDir(dir, path.join(dl, `${folder}.zip`)); // 干净 zip（10 页）
+        fs.rmSync(dir, { recursive: true, force: true });      // 模拟 keepFolderAfterZip=false
+
+        env.store.add({
+            id: 'rb1', gid: '889', title: 'book', folder, status: 'completed',
+            pages: [], done: 10, failed: 0, total: 10, adsRemoved: 2, createdAt: new Date().toISOString()
+        });
+
+        const res = await fetch(base + '/api/ads/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ taskId: 'rb1', actions: ['restore', 'rezip'] })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.restored.length, 2, '应从归档恢复 2 页');
+        assert.ok(d.rezip && d.rezip.entries === 12, `重压缩应为 12 条目（实际 ${d.rezip && d.rezip.entries}）`);
+        assert.ok(!env.store.get('rb1').adsRemoved, '回滚后应清除 adsRemoved');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
+test('广告图库：_ads 已归档（本子目录已删）后仍能从 archive 取到预览图', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads4');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const folder = 'book [890]';
+    try {
+        const dl = env.config.get('downloadDir');
+        const dir = path.join(dl, folder);
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 2; i++) spec.push([820, 1160]);
+        buildAdSample(dir, spec);
+
+        assert.ok(adfilter.moveToAds(dir, '11.png'));
+        const sha1 = adfilter.sha1File(path.join(dir, adfilter.ADS_DIR, '11.png'));
+        const lib = new adfilter.AdLibrary(env.tmp);
+        lib.addHit(sha1, '890', 11);
+        lib.save();
+
+        adfilter.archiveAds(dir, '890', env.tmp);            // 模拟 finalize：归档
+        fs.rmSync(dir, { recursive: true, force: true });    // 模拟压缩后删目录
+
+        env.store.add({
+            id: 'lib1', gid: '890', title: 'book', folder, status: 'completed',
+            pages: [], createdAt: new Date().toISOString()
+        });
+
+        const r1 = await fetch(base + '/api/ads/library', { headers: { 'X-API-Key': created.raw } });
+        const d1 = await r1.json();
+        assert.ok(
+            (d1.items || []).some(i => i.sha1 === sha1 && i.gids.includes('890')),
+            '图库应列出该指纹及命中的 gid'
+        );
+
+        const r2 = await fetch(base + `/api/ads/library/${sha1}/preview`, { headers: { 'X-API-Key': created.raw } });
+        assert.strictEqual(r2.status, 200, '应从 data/ads/archive 取到预览图');
+        const buf = Buffer.from(await r2.arrayBuffer());
+        assert.ok(buf.length > 100, '预览图内容不应为空');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
+test('广告白名单：加入与移除（回滚后想恢复该本自动清理时用）', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-wl2-'));
+    try {
+        const lib = new adfilter.AdLibrary(root);
+        lib.whitelistGid('12345');
+        assert.ok(lib.isGidWhitelisted('12345'), '应加入白名单');
+        assert.strictEqual(lib.summary().whitelistCount, 1);
+
+        assert.strictEqual(lib.unwhitelistGid('12345'), true, '应移除成功');
+        assert.strictEqual(lib.isGidWhitelisted('12345'), false, '移除后不再是白名单');
+        assert.strictEqual(lib.unwhitelistGid('not-exist'), false, '不存在时返回 false');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 
 /**************************************************************************
  * 运行器
