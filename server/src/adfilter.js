@@ -142,14 +142,31 @@ class AdLibrary {
         if (!Array.isArray(this.data.whitelistGids)) this.data.whitelistGids = [];
     }
 
-    hasSha1(h) { return !!(h && this.data.sha1[h]); }
+    hasSha1(h) {
+        const rec = h && this.data.sha1[h];
+        return !!(rec && !rec.pending);          // detect 模式收录的"疑似"指纹不参与判定
+    }
     hasBlockSha1(h) { return !!(h && this.data.blocklistSha1.includes(h)); }
     isGidWhitelisted(gid) { return this.data.whitelistGids.map(String).includes(String(gid)); }
+
+    /** detect 模式收录"疑似广告"指纹（pending，不参与后续自动判定，仅供图库展示/人工确认） */
+    addPending(sha1, gid, page) {
+        if (!sha1) return null;
+        const rec = this.data.sha1[sha1] || { hits: 0, firstGid: String(gid), lastSeen: null, pages: [] };
+        rec.pending = true;
+        rec.lastSeen = nowIso();
+        const key = `${gid}:${page}`;
+        if (!rec.pages.includes(key)) rec.pages.push(key);
+        if (rec.pages.length > 200) rec.pages = rec.pages.slice(-200);
+        this.data.sha1[sha1] = rec;
+        return rec;
+    }
 
     /** 记录一次命中；同一 sha1 跨 ≥2 个不同 gid 即视为"汉化组固定广告图" */
     addHit(sha1, gid, page) {
         if (!sha1) return null;
         const rec = this.data.sha1[sha1] || { hits: 0, firstGid: String(gid), lastSeen: null, pages: [] };
+        delete rec.pending;              // auto 确认后从"疑似"升级为已收录
         rec.hits += 1;
         rec.lastSeen = nowIso();
         const key = `${gid}:${page}`;
@@ -166,12 +183,12 @@ class AdLibrary {
         return [...new Set((rec.pages || []).map(p => String(p).split(':')[0]))];
     }
 
-    /** 匹配感知哈希（汉明距离 ≤ maxDist），返回命中的记录 */
+    /** 匹配感知哈希（汉明距离 ≤ maxDist），返回命中的记录；pending（疑似）不参与判定 */
     matchPhash(h, maxDist) {
         if (!h) return null;
         const limit = Number.isFinite(maxDist) ? Number(maxDist) : 8;
         for (const rec of this.data.phash) {
-            if (rec && hamming(rec.h, h) <= limit) return rec;
+            if (rec && !rec.pending && hamming(rec.h, h) <= limit) return rec;
         }
         return null;
     }
@@ -181,6 +198,7 @@ class AdLibrary {
         if (!h) return null;
         const rec = this.matchPhash(h, 4);
         if (rec) {
+            delete rec.pending;
             rec.hits = (rec.hits || 0) + 1;
             rec.lastSeen = nowIso();
             if (!Array.isArray(rec.gids)) rec.gids = [];
@@ -218,9 +236,12 @@ class AdLibrary {
     }
 
     summary() {
+        const keys = Object.keys(this.data.sha1);
+        const pending = keys.filter(k => this.data.sha1[k] && this.data.sha1[k].pending).length;
         return {
             version: this.data.version,
-            fingerprintCount: Object.keys(this.data.sha1).length,
+            fingerprintCount: keys.length - pending,   // 已确认（auto 移除过）
+            pendingCount: pending,                     // detect 模式收录的疑似
             phashCount: (this.data.phash || []).length,
             blocklistCount: this.data.blocklistSha1.length,
             whitelistCount: this.data.whitelistGids.length
@@ -246,6 +267,7 @@ const AD_DEFAULTS = {
     heightDev: 0.08,      // 高度偏离阈值（相对）
     keepPages: 5,         // 至少保留页数
     maxRemove: 8,         // 单本最多移除页数
+    gapTolerance: 2,      // 广告块内允许"被包围的弱特征页"数（无二维码/尺寸接近正文）
     usePhash: true,       // 感知哈希指纹库（需要 sharp，缺失自动降级）
     useQR: true,          // 二维码检出（需要 sharp + jsqr；缺失自动降级，实测广告页零误报）
     phashMaxDist: 8       // 感知哈希汉明距离阈值（≤ 视为同一张图）
@@ -283,20 +305,39 @@ function scorePage(p, base) {
 }
 
 /**
- * 从末页往前取"连续广告块"：
+ * 从末页往前取"连续广告块"，并容忍块内 1~2 页弱特征（无二维码 / 尺寸接近正文）：
  *   - score ≥ minScore 直接入选
- *   - score ≥ chainScore 需要相邻页（更靠末尾那页，或前一页）也 ≥ chainScore（连片先验）
- *   - 一旦遇到不满足的页立即停止（保证只删末尾连续块）
+ *   - score ≥ chainScore 需要相邻页也 ≥ chainScore（连片先验）
+ *   - 低分页先记入 gap：若随后又遇到高分页，说明它**被广告包围** → 一并计入
+ *     （实测 701535：末 5 页广告里第 39 页既无二维码、尺寸又接近正文，
+ *       旧实现会在此断裂，连带丢弃前面 2 页真广告）
+ *   - gap 连续超过 gapTolerance 页 或 前方不再是广告 → 立即停止
  */
 function selectChain(scored, opts) {
     const n = scored.length;
     const selected = new Array(n).fill(false);
+    const gapTol = Number.isFinite(opts.gapTolerance) ? opts.gapTolerance : 2;
+    const chainScore = Number.isFinite(opts.chainScore) ? opts.chainScore : 0.5;
+
+    let gap = [];
     for (let i = n - 1; i >= 0; i--) {
         const strong = scored[i].score >= opts.minScore;
-        const weak = scored[i].score >= opts.chainScore;
-        if (strong) { selected[i] = true; continue; }
-        if (weak && (selected[i + 1] || (i > 0 && scored[i - 1].score >= opts.chainScore))) {
+        const weak = scored[i].score >= chainScore;
+
+        if (strong) {
+            for (const j of gap) selected[j] = true;   // 被广告包围的低分页也算广告
+            gap = [];
             selected[i] = true;
+            continue;
+        }
+        if (weak && (selected[i + 1] || (i > 0 && scored[i - 1].score >= chainScore))) {
+            selected[i] = true;
+            gap = [];
+            continue;
+        }
+        // 低分页：只有在"后面已确认是广告"时才可能作为 gap 被后续高分页救回
+        if (selected[i + 1] && gap.length < gapTol) {
+            gap.push(i);
             continue;
         }
         break;
@@ -339,7 +380,7 @@ function scanPages({ gid, pages, opts }) {
             opts: o
         };
         scored = list.slice(n - win).map(p => scorePage(p, base));
-        const sel = selectChain(scored, { minScore, chainScore: o.chainScore });
+        const sel = selectChain(scored, { minScore, chainScore: o.chainScore, gapTolerance: o.gapTolerance });
         scored.forEach((p, i) => { p.selected = sel[i]; });
 
         const cnt = sel.filter(Boolean).length;
@@ -486,6 +527,16 @@ function archiveAds(dir, gid, dataDir) {
     return { moved, dir: dest };
 }
 
+/** 复制（不移动）单页到归档目录：detect 模式收录可疑页，供广告图库预览 */
+function copyToArchive(dir, file, gid, dataDir) {
+    const dest = archiveDir(dataDir, gid);
+    try { fs.mkdirSync(dest, { recursive: true }); } catch (e) { return false; }
+    try {
+        fs.copyFileSync(path.join(dir, file), path.join(dest, file));
+        return true;
+    } catch (e) { return false; }
+}
+
 /** 从归档目录恢复广告页到本子目录（回滚用；目录不存在时会先创建） */
 function restoreFromArchive(dir, gid, dataDir) {
     const src = archiveDir(dataDir, gid);
@@ -525,6 +576,8 @@ function buildOpts(cfg, task, modeOverride, lib) {
         windowMax: num('adFilterWindowMax', AD_DEFAULTS.windowMax),
         minScore: num('adFilterMinScore', AD_DEFAULTS.minScore),
         chainScore: num('adFilterChainScore', AD_DEFAULTS.chainScore),
+        gapTolerance: num('adFilterGapTolerance', AD_DEFAULTS.gapTolerance),
+        collectDetect: cfg.get('adFilterCollectDetect') !== false,
         dimShareMin: num('adFilterDimShareMin', AD_DEFAULTS.dimShareMin),
         keepPages: num('adFilterKeepPages', AD_DEFAULTS.keepPages),
         maxRemove: num('adFilterMaxRemove', AD_DEFAULTS.maxRemove),
@@ -631,10 +684,21 @@ async function run({ dir, task, cfg, dataDir, logger, mode: modeOverride }) {
         return { verdict: result.verdict, removed: [], failed: [], candidate: [], scan };
     }
 
-    // detect：只标记，不动文件
+    // detect：不删除文件，但把候选页复制到归档并收录"疑似"指纹（广告图库可见，便于人工处理）
     if (opts.mode === 'detect') {
-        appendLog(dataDir, Object.assign(baseLog, { candidate: candidates, removed: [] }));
-        if (logger) logger.info(`[gid:${task.gid}] 🔍 检测到疑似广告 ${candidates.length} 页（detect 模式未删除）: ${candidates.join(',')}`);
+        let collected = 0;
+        for (const n of candidates) {
+            const p = result.pages.find(x => x.n === n);
+            if (!p) continue;
+            if (p.sha1 && lib.addPending(p.sha1, task.gid, n)) collected++;
+            if (opts.collectDetect !== false) copyToArchive(dir, p.file, task.gid, dataDir);
+        }
+        if (collected) lib.save();
+        scan.collected = collected;
+        appendLog(dataDir, Object.assign(baseLog, { candidate: candidates, removed: [], collected }));
+        if (logger) {
+            logger.info(`[gid:${task.gid}] 🔍 检测到疑似广告 ${candidates.length} 页（detect 模式未删除，已收录 ${collected} 条指纹到广告图库）: ${candidates.join(',')}`);
+        }
         return { verdict: 'detect', removed: [], failed: [], candidate: candidates, scan };
     }
 

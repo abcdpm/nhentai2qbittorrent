@@ -2365,6 +2365,60 @@ test('广告白名单：加入与移除（回滚后想恢复该本自动清理�
 });
 
 
+test('广告判定：广告块内夹 1 页弱特征页（无二维码且尺寸接近正文）也应整块移除', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-gap-'));
+    try {
+        // 20 页：1-15 正文；16,17 广告；18 尺寸接近正文（弱特征）；19,20 广告
+        const spec = [];
+        for (let i = 0; i < 15; i++) spec.push([1280, 1800]);
+        spec.push([900, 1200], [900, 1200], [1268, 1800], [900, 1200], [900, 1200]);
+        const pages = buildAdSample(dir, spec);
+        const r = adfilter.scanPages({ gid: '1', pages, opts: { mode: 'detect', hasAdsTag: true } });
+        assert.deepStrictEqual(r.removed, [16, 17, 18, 19, 20],
+            '被广告包围的低分页应一并移除（实测样例 701535 就是这种情形）');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('detect 模式：收录疑似指纹（pending）并复制到归档供广告图库预览', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-pending-'));
+    try {
+        const dataDir = path.join(root, 'data');
+        const dir = path.join(root, 'book [901]');
+        const spec = [];
+        for (let i = 0; i < 10; i++) spec.push([1280, 1800]);
+        for (let i = 0; i < 2; i++) spec.push([820, 1160]);
+        buildAdSample(dir, spec);
+
+        const mkCfg = (mode) => ({ file: path.join(dataDir, 'config.json'), get: (k) => (k === 'adFilterMode' ? mode : undefined) });
+        const r = await adfilter.run({
+            dir, task: { id: 't', gid: '901', meta: { hasAdsTag: true } }, cfg: mkCfg('detect'), dataDir
+        });
+        assert.deepStrictEqual(r.candidate, [11, 12], 'detect 应给出候选页');
+        assert.strictEqual(r.scan.collected, 2, '应收录 2 条疑似指纹');
+        assert.ok(fs.existsSync(path.join(dir, '11.png')), 'detect 模式不得删除原文件');
+
+        const lib = new adfilter.AdLibrary(dataDir);
+        assert.strictEqual(lib.summary().pendingCount, 2, '应记为疑似');
+        assert.strictEqual(lib.summary().fingerprintCount, 0, '疑似不计入已确认');
+        const sha1 = adfilter.sha1File(path.join(dir, '11.png'));
+        assert.strictEqual(lib.hasSha1(sha1), false, 'pending 指纹不参与自动判定（避免错误传播）');
+
+        const arch = adfilter.archiveDir(dataDir, '901');
+        assert.ok(fs.existsSync(path.join(arch, '11.png')), '应复制一份到归档供图库预览');
+
+        const r2 = await adfilter.run({
+            dir, task: { id: 't', gid: '901', meta: { hasAdsTag: true } }, cfg: mkCfg('auto'), dataDir
+        });
+        assert.deepStrictEqual(r2.removed, [11, 12], 'auto 应移除候选页');
+        assert.strictEqual(new adfilter.AdLibrary(dataDir).hasSha1(sha1), true, 'auto 后该指纹升级为已确认');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+
 /**************************************************************************
  * 运行器
  *************************************************************************/

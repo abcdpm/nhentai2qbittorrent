@@ -514,19 +514,27 @@
         try {
             const d = await api('/api/ads/library');
             const lib = d.library || {};
-            $('#ads-lib-summary').textContent = `指纹 ${lib.fingerprintCount || 0} 条 · 感知哈希 ${lib.phashCount || 0} 条 · 误判屏蔽 ${lib.blocklistCount || 0} 条 · 本子白名单 ${lib.whitelistCount || 0} 个`;
+            $('#ads-lib-summary').textContent =
+                `已确认 ${lib.fingerprintCount || 0} 条 · 疑似 ${lib.pendingCount || 0} 条`
+                + ` · 感知哈希 ${lib.phashCount || 0} 条 · 误判屏蔽 ${lib.blocklistCount || 0} 条`
+                + ` · 本子白名单 ${lib.whitelistCount || 0} 个`;
             const grid = $('#ads-lib-grid');
             const items = d.items || [];
             if (!items.length) {
-                grid.innerHTML = '<div class="muted small">还没有收集到广告图（下载含广告的本子并移除广告后会自动积累指纹）</div>';
+                grid.innerHTML = `<div class="muted small" style="line-height:1.9;">
+                    还没有收集到广告图。<br>
+                    · <b>auto</b> 模式：被移除的广告页会自动收录到这里（图片备份在 <code>_ads/</code> 与 <code>data/ads/archive/</code>）<br>
+                    · <b>detect</b> 模式：只收录「疑似」页并复制一份预览图，不删除原文件<br>
+                    · 也可以到「🧹 广告清理」页上传本地 zip 手动处理
+                </div>`;
                 return;
             }
             grid.innerHTML = items.map(it => `
-                <div class="ads-item">
+                <div class="ads-item ${it.pending ? 'is-pending' : ''}">
                     <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="${esc(String(it.sha1).slice(0, 8))}">
                     <div class="ads-meta">
                         <span><code>${esc(String(it.sha1).slice(0, 10))}…</code></span>
-                        <span class="tag-ad">命中 ${it.hits}</span>
+                        <span class="${it.pending ? 'tag-pending' : 'tag-ad'}">${it.pending ? '疑似' : '已确认 ' + it.hits}</span>
                     </div>
                     <div class="muted small">本子：${(it.gids || []).slice(0, 6).map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
                     <button class="btn small ghost" data-block="${esc(it.sha1)}">🚫 屏蔽此图（今后不自动删）</button>

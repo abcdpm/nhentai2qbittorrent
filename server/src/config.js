@@ -38,6 +38,8 @@ const DEFAULTS = {
     adFilterWindowMax: 20,          // 动态扩展上限（窗口被广告占满时每次 +2 页）
     adFilterMinScore: 0.8,          // 直接判定为广告的分数阈值
     adFilterChainScore: 0.5,        // 连片判定：单页阈值（相邻页也达该值才入选）
+    adFilterGapTolerance: 2,        // 广告块内可容忍的"被包围弱特征页"数（如无二维码且尺寸接近正文）
+    adFilterCollectDetect: true,    // detect 模式也把疑似页复制到归档并收录指纹（广告图库可见）
     adFilterDimShareMin: 0.6,       // 维度门控：宽/高众数占比低于该值则禁用该维度信号
     adFilterKeepPages: 5,           // 至少保留页数
     adFilterMaxRemove: 8,           // 单本最多移除页数

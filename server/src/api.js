@@ -478,9 +478,11 @@ function createHandler(ctx) {
                 const items = Object.entries(lib.data.sha1 || {}).map(([sha1, rec]) => ({
                     sha1,
                     hits: rec.hits || 0,
+                    pending: !!rec.pending,
                     gids: [...new Set((rec.pages || []).map(p => String(p).split(':')[0]))],
+                    pages: (rec.pages || []).slice(-20),
                     lastSeen: rec.lastSeen || null
-                })).sort((a, b) => b.hits - a.hits);
+                })).sort((a, b) => (a.pending === b.pending ? b.hits - a.hits : (a.pending ? 1 : -1)));
                 const phashItems = (lib.data.phash || []).map(rec => ({
                     phash: rec.h,
                     hits: rec.hits || 0,
