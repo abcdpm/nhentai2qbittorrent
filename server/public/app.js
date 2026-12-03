@@ -520,9 +520,22 @@
                 `已确认 ${lib.fingerprintCount || 0} 条 · 疑似 ${lib.pendingCount || 0} 条`
                 + ` · 感知哈希 ${lib.phashCount || 0} 条 · 误判屏蔽 ${lib.blocklistCount || 0} 条`
                 + ` · 本子白名单 ${lib.whitelistCount || 0} 个 · 列表 ${items.length} 项`;
-            const grid = $('#ads-lib-grid');
             const hint = $('#ads-lib-hint');
+            // 兼容极旧 index.html（可能还没有 #ads-lib-grid 容器）：动态补齐，避免整页渲染中断
+            let grid = $('#ads-lib-grid');
+            if (!grid) {
+                grid = document.createElement('div');
+                grid.id = 'ads-lib-grid';
+                grid.className = 'ads-grid';
+                const anchor = $('#ads-lib-summary');
+                if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(grid, anchor.nextSibling);
+                else grid = null;
+            }
             if (hint) hint.textContent = '';
+            if (!grid) {
+                if (hint) hint.textContent = '⚠ 当前页面的 HTML 是旧版本（缺少图库容器 #ads-lib-grid），请强制刷新（Ctrl+Shift+R）或清除站点数据后重新登录';
+                return;
+            }
 
             // 能力探测：后端若是旧版（缺 fetch-previews/rescan），直接给出明确提示而不是让按钮去撞 404
             let caps = null;
@@ -567,6 +580,13 @@
                 </div>`;
             }).join('');
 
+            // 自检：数据有、卡片却为 0 → 多数是前端资源版本错配（HTML/CSS 是旧的），给出可执行提示
+            if (!grid.children.length) {
+                if (hint) {
+                    hint.textContent = `⚠ 图库数据已加载（${items.length} 项），但卡片未渲染：请强制刷新（Ctrl+Shift+R）`
+                        + '／清除站点数据后重新登录；若已是最新版本仍为空，请把此提示反馈给开发者';
+                }
+            }
             // 异步加载缩略图；缺失时给出明确占位与提示（历史本子可能没有备份图）
             let missing = 0;
             await Promise.all($$('#ads-lib-grid .ads-thumb').map(async (img) => {
@@ -583,6 +603,11 @@
                 hint.textContent = `⚠ ${missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从 nhentai 重新抓取`;
             }
         } catch (e) {
+            const hint = $('#ads-lib-hint');
+            if (hint) {
+                hint.textContent = `⚠ 加载广告图库失败：${e.message}`
+                    + '（请强制刷新 Ctrl+Shift+R／清除站点数据后重试；仍然失败请把这句提示反馈给开发者）';
+            }
             toast('加载广告图库失败：' + esc(e.message), 'err');
         }
     }
