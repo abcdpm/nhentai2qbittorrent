@@ -511,7 +511,7 @@
         }
     }
 
-    async function loadAdsLibrary() {
+    async function loadAdsLibrary(opts = {}) {
         try {
             const d = await api('/api/ads/library');
             const lib = d.library || {};
@@ -531,7 +531,7 @@
                 if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(grid, anchor.nextSibling);
                 else grid = null;
             }
-            if (hint) hint.textContent = '';
+            if (hint) hint.textContent = opts.hint || '';
             if (!grid) {
                 if (hint) hint.textContent = '⚠ 当前页面的 HTML 是旧版本（缺少图库容器 #ads-lib-grid），请强制刷新（Ctrl+Shift+R）或清除站点数据后重新登录';
                 return;
@@ -576,12 +576,13 @@
                     </div>
                     <div class="muted small">本子：${gids.map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
                     <div class="muted small">页码：${pages.join(', ') || '—'}</div>
+                    ${gids.length ? `<button class="btn small ghost" data-fetch-gid="${esc(gids[0])}">🔄 补全此图</button>` : ''}
                     <button class="btn small ghost" data-block="${esc(it.sha1)}">🚫 屏蔽此图（今后不自动删）</button>
                 </div>`;
             }).join('');
 
             // 自检：数据有、卡片却为 0 → 多数是前端资源版本错配（HTML/CSS 是旧的），给出可执行提示
-            if (!grid.children.length) {
+            if (!grid.children.length && !opts.hint) {
                 if (hint) {
                     hint.textContent = `⚠ 图库数据已加载（${items.length} 项），但卡片未渲染：请强制刷新（Ctrl+Shift+R）`
                         + '／清除站点数据后重新登录；若已是最新版本仍为空，请把此提示反馈给开发者';
@@ -599,7 +600,7 @@
                     img.alt = '无预览图';
                 }
             }));
-            if (missing && hint && canFetch) {
+            if (missing && hint && canFetch && !opts.hint) {
                 hint.textContent = `⚠ ${missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从 nhentai 重新抓取`;
             }
         } catch (e) {
@@ -963,14 +964,16 @@
             btn.disabled = true;
             try {
                 const d = await api('/api/ads/library');
-                const gids = [...new Set((d.items || []).flatMap(it => it.gids || []))].slice(0, 20);
+                // 过去只取前 20 个 gid，导致「点了补全没反应」；这里全量串行处理并实时反馈进度
+                const gids = [...new Set((d.items || []).flatMap(it => it.gids || []))].slice(0, 200);
                 if (!gids.length) { toast('没有需要补全的本子', 'err'); return; }
                 let ok = 0;
                 let failed = 0;
                 let collected = 0;
                 const reasons = [];
-                for (const gid of gids) {
-                    if (hint) hint.textContent = `正在回填广告预览… ${ok + failed + 1}/${gids.length}（gid ${gid}）`;
+                for (let i = 0; i < gids.length; i++) {
+                    const gid = gids[i];
+                    if (hint) hint.textContent = `正在补全广告预览… ${i + 1}/${gids.length}（gid ${gid}）`;
                     let got = 0;
                     let reason = '';
                     // ① 首选：按任务记录的广告页码直接从 nhentai 重抓（zip 里没有广告页）
@@ -995,10 +998,10 @@
                         if (reason) reasons.push(`${gid}: ${reason}`);
                     }
                 }
-                const tail = reasons.length ? `；首条失败原因 → ${reasons[0]}` : '';
-                if (hint) hint.textContent = `✓ 重扫完成：${ok} 本成功 / ${failed} 本失败，新增 ${collected} 条预览${tail}`;
-                toast(`重扫完成：新增 ${collected} 条预览（${failed} 本无图）`, collected ? 'ok' : 'err');
-                loadAdsLibrary();
+                const tail = reasons.length ? `；失败示例 → ${reasons.slice(0, 2).join(' ｜ ')}` : '';
+                const doneMsg = `✓ 补全完成：${ok} 本成功 / ${failed} 本失败，新增 ${collected} 条预览${tail}`;
+                toast(`补全完成：新增 ${collected} 条预览（${failed} 本无图）`, collected ? 'ok' : 'err');
+                loadAdsLibrary({ hint: doneMsg });
             } catch (e) {
                 toast('补全失败：' + esc(e.message), 'err');
             } finally {
@@ -1034,8 +1037,34 @@
             }
         });
 
-        // 广告图库：屏蔽误判的广告图
+        // 广告图库：单条补全预览图（历史记录本地已无备份时最实用）/ 屏蔽误判
         $('#ads-lib-grid').addEventListener('click', async (e) => {
+            // ① 单条补全：按该图的 gid 从 nhentai 重抓对应广告页
+            const fetchBtn = e.target.closest('button[data-fetch-gid]');
+            if (fetchBtn) {
+                const gid = fetchBtn.dataset.fetchGid;
+                const hint = $('#ads-lib-hint');
+                const oldText = fetchBtn.textContent;
+                fetchBtn.disabled = true;
+                fetchBtn.textContent = '补全中…';
+                if (hint) hint.textContent = `正在从 nhentai 抓取 gid ${gid} 的广告页…`;
+                try {
+                    const r = await api('/api/ads/fetch-previews', { method: 'POST', body: { gid } });
+                    const n = r.fetched || 0;
+                    const msg = n
+                        ? `✓ gid ${gid}：新增 ${n} 张预览（第 ${(r.pages || []).join(', ')} 页）`
+                        : `⚠ gid ${gid}：没有抓到图${Array.isArray(r.reasons) && r.reasons.length ? `（${r.reasons[0]}）` : ''}`;
+                    toast(`gid ${gid}：新增 ${n} 张预览`, n ? 'ok' : 'err');
+                    loadAdsLibrary({ hint: msg });
+                } catch (err) {
+                    if (hint) hint.textContent = `⚠ gid ${gid} 补全失败：${err.message}`;
+                    toast('补全失败：' + esc(err.message), 'err');
+                    fetchBtn.disabled = false;
+                    fetchBtn.textContent = oldText;
+                }
+                return;
+            }
+            // ② 屏蔽误判
             const btn = e.target.closest('button[data-block]');
             if (!btn) return;
             const sha1 = btn.dataset.block;
