@@ -401,7 +401,8 @@
     /** 需要 API Key 的图片/文件 → blob URL（供 <img> / 下载使用） */
     async function authedBlobUrl(path) {
         const res = await fetch(API_BASE + String(path).replace(/^\/+/, ''), {
-            headers: { 'X-API-Key': state.apiKey }
+            headers: { 'X-API-Key': state.apiKey },
+            cache: 'no-store'          // 避免浏览器复用早期 404 缓存
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return URL.createObjectURL(await res.blob());
@@ -570,7 +571,8 @@
             let missing = 0;
             await Promise.all($$('#ads-lib-grid .ads-thumb').map(async (img) => {
                 try {
-                    img.src = await authedBlobUrl(`api/ads/library/${img.dataset.sha1}/preview`);
+                    // 用不含 "ads" 的短路径：uBlock 等拦截器常按 URL 关键词拦 /ads/
+                    img.src = await authedBlobUrl(`api/al/preview/${img.dataset.sha1}`);
                 } catch (err) {
                     missing++;
                     img.classList.add('ads-thumb-missing');

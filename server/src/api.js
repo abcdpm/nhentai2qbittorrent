@@ -98,10 +98,10 @@ function sendFile(res, file, opts = {}) {
     let stat;
     try { stat = fs.statSync(file); } catch (e) { sendJson(res, 404, { ok: false, error: '文件不存在' }); return; }
     const ext = path.extname(file).toLowerCase();
-    const headers = {
+    const headers = Object.assign({
         'Content-Type': opts.type || MIME[ext] || 'application/octet-stream',
         'Content-Length': stat.size
-    };
+    }, opts.headers || {});
     if (opts.download) {
         headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(opts.download)}`;
     }
@@ -568,12 +568,23 @@ function createHandler(ctx) {
                 sendJson(res, 200, { ok: true, library: lib.summary(), whitelistGids: lib.data.whitelistGids });
                 return;
             }
+            // ---- 广告图库预览图：新增不含 "ads" 的短路径（避免被 uBlock 等广告拦截器按 URL 关键词拦截）----
+            {
+                const m = pathname.match(/^\/api\/al\/preview\/([a-f0-9]{8,64})$/i);
+                if (m && method === 'GET') {
+                    const file = findAdFile(m[1]);
+                    if (!file) { sendJson(res, 404, { ok: false, error: '本地已无该广告图（可能超过保留期）' }); return; }
+                    sendFile(res, file, { headers: { 'Cache-Control': 'no-store' } });
+                    return;
+                }
+            }
             {
                 const m = pathname.match(/^\/api\/ads\/library\/([a-f0-9]{8,64})\/preview$/i);
                 if (m && method === 'GET') {
                     const file = findAdFile(m[1]);
                     if (!file) { sendJson(res, 404, { ok: false, error: '本地已无该广告图（可能超过保留期）' }); return; }
-                    sendFile(res, file);
+                    // no-store：避免浏览器把早期 404 缓存下来，导致后补的图片仍不显示
+                    sendFile(res, file, { headers: { 'Cache-Control': 'no-store' } });
                     return;
                 }
             }
@@ -660,6 +671,7 @@ function createHandler(ctx) {
                 }
                 // media_id 来源：任务 meta → 退回调用源站接口补一次（服务端 v2 API 可用）
                 let mediaId = task.meta && task.meta.mediaId;
+                let metaErr = '';
                 if (!mediaId) {
                     try {
                         const meta = await fetchGalleryMeta(task.gid, config, logger);
@@ -668,7 +680,10 @@ function createHandler(ctx) {
                             task.meta = Object.assign({}, task.meta || {}, meta);
                             if (found) { found.meta = task.meta; store.persist(); }
                         }
-                    } catch (e) { /* ignore */ }
+                    } catch (e) {
+                        metaErr = e.message;
+                        if (logger) logger.warn(`[gid:${task.gid}] 回填预览时补取元数据失败: ${e.message}`);
+                    }
                 }
 
                 if (!pages.length) {
@@ -697,7 +712,14 @@ function createHandler(ctx) {
                     });
                     return;
                 }
-                if (!mediaId) { sendJson(res, 400, { ok: false, error: '缺少 media_id 且无法补取，无法构造图片地址' }); return; }
+                if (!mediaId) {
+                    sendJson(res, 400, {
+                        ok: false,
+                        error: `缺少 media_id 且无法补取${metaErr ? `（${metaErr}）` : ''}，无法构造图片地址`,
+                        diagnostic: { gid, metaError: metaErr, hasTask: !!found, hasAdsScan: !!(found && found.adsScan) }
+                    });
+                    return;
+                }
 
                 const archDir = adfilter.archiveDir(dataDir, task.gid);
                 try { fs.mkdirSync(archDir, { recursive: true }); } catch (e) { /* ignore */ }
