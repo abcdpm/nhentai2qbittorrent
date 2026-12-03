@@ -672,7 +672,29 @@ function createHandler(ctx) {
                 }
 
                 if (!pages.length) {
-                    sendJson(res, 400, { ok: false, error: '该本子没有广告页记录（图库里也没有页码），只能重新下载' });
+                    // 诊断：库里有多少记录、命中该 gid 的有多少 —— 便于区分"没记录"与"gid 不匹配"
+                    let total = 0;
+                    let matched = 0;
+                    try {
+                        const libAll = new adfilter.AdLibrary(dataDir);
+                        const recs = Object.values(libAll.data.sha1 || {});
+                        total = recs.length;
+                        for (const rec of recs) {
+                            const keys = Array.isArray(rec.pages) ? rec.pages : [];
+                            if (keys.some(k => String(k).split(':')[0] === String(gid))) matched++;
+                        }
+                    } catch (e) { /* ignore */ }
+                    sendJson(res, 400, {
+                        ok: false,
+                        error: `该本子没有广告页记录（图库共 ${total} 条、命中 gid ${gid} 的 ${matched} 条；任务记录${found ? '存在但无广告页记录' : '已不存在'}）→ 需在 auto 模式下重新下载该本子`,
+                        diagnostic: {
+                            gid,
+                            libraryRecords: total,
+                            matchedRecords: matched,
+                            hasTask: !!found,
+                            hasAdsScan: !!(found && found.adsScan)
+                        }
+                    });
                     return;
                 }
                 if (!mediaId) { sendJson(res, 400, { ok: false, error: '缺少 media_id 且无法补取，无法构造图片地址' }); return; }

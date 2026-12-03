@@ -2773,6 +2773,44 @@ test('API：/api/nh/test 校验 nhentai API Key（未配置时明确提示且不
 });
 
 
+test('fetch-previews：图库无该 gid 页码时返回 400 并带可定位诊断', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('ads9');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        // 图库里只有**其它** gid 的记录；任务记录也不存在
+        const lib = new adfilter.AdLibrary(env.tmp);
+        lib.addHit('sha-other', '999999', 5);
+        lib.save();
+
+        const res = await fetch(base + '/api/ads/fetch-previews', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '123001' })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 400, JSON.stringify(d));
+        assert.ok(d.diagnostic, '应返回 diagnostic 便于定位');
+        assert.strictEqual(d.diagnostic.libraryRecords, 1, '诊断应报告库记录总数');
+        assert.strictEqual(d.diagnostic.matchedRecords, 0, '诊断应报告命中 gid 的记录数');
+        assert.strictEqual(d.diagnostic.hasTask, false, '诊断应报告任务是否存在');
+        assert.ok(/命中 gid 123001 的 0 条/.test(d.error), '错误信息应包含命中数量');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+
 /**************************************************************************
  * 运行器
  *************************************************************************/
