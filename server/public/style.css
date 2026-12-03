@@ -374,4 +374,8 @@ input[type="file"]::file-selector-button:hover {
 .ads-job-row:last-child { border-bottom: none; }
 .ads-job-row .task-title { font-size: 13.5px; }
 .ads-thumb-missing { min-height: 120px; background: var(--bg-soft); border: 1px dashed var(--border); object-fit: contain; }
-.ads-item .btn { width: 100%; }
+.ads-item .ads-line { overflow-wrap: anywhere; }
+/* 卡片底部按钮区：吸底对齐 + 严格等高 + 长文案不撑破窄卡片 */
+.ads-actions { margin-top: auto; display: grid; gap: 6px; }
+.ads-actions .btn { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ads-actions .btn.is-ph { visibility: hidden; }

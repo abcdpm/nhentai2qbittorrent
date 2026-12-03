@@ -511,11 +511,120 @@
         }
     }
 
+    /* ---------- 广告图库：分页 + 缩略图懒加载 ---------- */
+    const adsLibState = { page: 1, pageSize: 24, items: [], canFetch: false, hintLock: false, missing: 0 };
+    let adsThumbObserver = null;
+
+    /** 翻页/重渲染前释放旧 blob URL，避免图片内存越攒越多 */
+    function releaseAdsThumbs() {
+        $$('#ads-lib-grid .ads-thumb').forEach(img => {
+            if (img.src && img.src.startsWith('blob:')) { try { URL.revokeObjectURL(img.src); } catch (e) {} img.src = ''; }
+        });
+    }
+    function stopAdsThumbObserver() {
+        if (adsThumbObserver) { adsThumbObserver.disconnect(); adsThumbObserver = null; }
+    }
+
+    /** 拉取一张缩略图（带鉴权，失败→占位样式 + 提示计数） */
+    async function loadAdsThumb(img) {
+        try {
+            // 用不含 "ads" 的短路径：uBlock 等拦截器常按 URL 关键词拦 /ads/
+            const url = await authedBlobUrl(`api/al/preview/${img.dataset.sha1}`);
+            if (!img.isConnected) { try { URL.revokeObjectURL(url); } catch (e) {} return; } // 等待期间已翻页：丢弃
+            img.src = url;
+        } catch (err) {
+            adsLibState.missing++;
+            img.classList.add('ads-thumb-missing');
+            img.alt = '无预览图';
+            const hint = $('#ads-lib-hint');
+            if (hint && adsLibState.canFetch && !adsLibState.hintLock) {
+                hint.textContent = `⚠ 本页 ${adsLibState.missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从 nhentai 重新抓取`;
+            }
+        }
+    }
+
+    /** 缩略图懒加载：进入视口前 200px 才请求；老浏览器降级为当前页直接加载（24 张，量可控） */
+    function observeAdsThumbs() {
+        stopAdsThumbObserver();
+        const thumbs = $$('#ads-lib-grid .ads-thumb');
+        if (!('IntersectionObserver' in window)) { thumbs.forEach(loadAdsThumb); return; }
+        adsThumbObserver = new IntersectionObserver((entries) => {
+            for (const en of entries) {
+                if (en.isIntersecting) { adsThumbObserver.unobserve(en.target); loadAdsThumb(en.target); }
+            }
+        }, { rootMargin: '200px 0px' });
+        thumbs.forEach(img => adsThumbObserver.observe(img));
+    }
+
+    function renderAdsLibCard(it) {
+        const gids = (it.gids || []).slice(0, 8);
+        const pages = (it.pages || []).slice(-8).map(x => String(x).split(':')[1]);
+        // 无 gid 的卡片渲染一个隐藏占位：保证所有卡片的按钮区等高、底边对齐
+        const fetchBtn = gids.length
+            ? `<button class="btn small ghost" data-fetch-gid="${esc(gids[0])}" title="从 nhentai 重新抓取该本子的广告页作为预览图">🔄 补全此图</button>`
+            : `<span class="btn small ghost is-ph" aria-hidden="true">🔄 补全此图</span>`;
+        return `
+            <div class="ads-item ${it.pending ? 'is-pending' : ''}">
+                <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="无预览图" loading="lazy">
+                <div class="ads-meta">
+                    <span><code>${esc(String(it.sha1).slice(0, 10))}…</code></span>
+                    <span class="${it.pending ? 'tag-pending' : 'tag-ad'}">${it.pending ? '疑似' : '已确认 ' + it.hits}</span>
+                </div>
+                <div class="muted small ads-line">本子：${gids.map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
+                <div class="muted small ads-line">页码：${pages.join(', ') || '—'}</div>
+                <div class="ads-actions">
+                    ${fetchBtn}
+                    <button class="btn small ghost" data-block="${esc(it.sha1)}" title="屏蔽后，今后不再自动删除这张图">🚫 屏蔽此图</button>
+                </div>
+            </div>`;
+    }
+
+    function renderAdsLibPager() {
+        let el = $('#ads-lib-pager');
+        if (!el) {
+            // 兼容旧版 index.html（没有分页容器）：动态补齐
+            el = document.createElement('div');
+            el.id = 'ads-lib-pager';
+            el.className = 'pager';
+            const grid = $('#ads-lib-grid');
+            if (grid && grid.parentNode) grid.parentNode.insertBefore(el, grid.nextSibling);
+            else return;
+        }
+        const totalPages = Math.max(1, Math.ceil(adsLibState.items.length / adsLibState.pageSize));
+        const page = adsLibState.page, total = adsLibState.items.length;
+        if (totalPages <= 1) {
+            el.innerHTML = total ? `<span class="muted small">共 ${total} 条</span>` : '';
+            return;
+        }
+        el.innerHTML = `
+            <button class="btn small" data-page="prev" ${page <= 1 ? 'disabled' : ''}>‹ 上一页</button>
+            <span class="muted small">第 ${page} / ${totalPages} 页 · 共 ${total} 条</span>
+            <button class="btn small" data-page="next" ${page >= totalPages ? 'disabled' : ''}>下一页 ›</button>
+        `;
+    }
+
+    /** 渲染当前页卡片 + 分页条，并挂上懒加载观察器 */
+    function renderAdsLibPage() {
+        const grid = $('#ads-lib-grid');
+        if (!grid) return;
+        releaseAdsThumbs();
+        stopAdsThumbObserver();
+        adsLibState.missing = 0;
+        const totalPages = Math.max(1, Math.ceil(adsLibState.items.length / adsLibState.pageSize));
+        adsLibState.page = Math.min(Math.max(1, adsLibState.page), totalPages);
+        const slice = adsLibState.items.slice((adsLibState.page - 1) * adsLibState.pageSize, adsLibState.page * adsLibState.pageSize);
+        grid.innerHTML = slice.map(renderAdsLibCard).join('');
+        renderAdsLibPager();
+        observeAdsThumbs();
+    }
+
     async function loadAdsLibrary(opts = {}) {
         try {
             const d = await api('/api/ads/library');
             const lib = d.library || {};
             const items = d.items || [];
+            adsLibState.items = items;           // 分页/懒加载共用这份数据
+            adsLibState.hintLock = !!opts.hint;  // 外部指定的结果提示优先于缺图提示
             $('#ads-lib-summary').textContent =
                 `已确认 ${lib.fingerprintCount || 0} 条 · 疑似 ${lib.pendingCount || 0} 条`
                 + ` · 感知哈希 ${lib.phashCount || 0} 条 · 误判屏蔽 ${lib.blocklistCount || 0} 条`
@@ -542,6 +651,7 @@
             try { caps = await api('/api/ads/capabilities'); } catch (e) { caps = null; }
             const btnRescan = $('#btn-ads-rescan');
             const canFetch = !!(caps && caps.features && (caps.features.fetchPreviews || caps.features.rescan));
+            adsLibState.canFetch = canFetch;
             if (btnRescan) {
                 btnRescan.disabled = !canFetch;
                 btnRescan.title = canFetch
@@ -555,6 +665,9 @@
             }
 
             if (!items.length) {
+                releaseAdsThumbs();
+                stopAdsThumbObserver();
+                renderAdsLibPager();
                 grid.innerHTML = `<div class="muted small" style="line-height:1.9;">
                     还没有收集到广告图。<br>
                     · <b>auto</b> 模式：被移除的广告页会自动收录到这里（图片备份在 <code>_ads/</code> 与 <code>data/ads/archive/</code>）<br>
@@ -564,22 +677,7 @@
                 return;
             }
 
-            grid.innerHTML = items.map(it => {
-                const gids = (it.gids || []).slice(0, 8);
-                const pages = (it.pages || []).slice(-8).map(x => String(x).split(':')[1]);
-                return `
-                <div class="ads-item ${it.pending ? 'is-pending' : ''}">
-                    <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="无预览图">
-                    <div class="ads-meta">
-                        <span><code>${esc(String(it.sha1).slice(0, 10))}…</code></span>
-                        <span class="${it.pending ? 'tag-pending' : 'tag-ad'}">${it.pending ? '疑似' : '已确认 ' + it.hits}</span>
-                    </div>
-                    <div class="muted small">本子：${gids.map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
-                    <div class="muted small">页码：${pages.join(', ') || '—'}</div>
-                    ${gids.length ? `<button class="btn small ghost" data-fetch-gid="${esc(gids[0])}">🔄 补全此图</button>` : ''}
-                    <button class="btn small ghost" data-block="${esc(it.sha1)}">🚫 屏蔽此图（今后不自动删）</button>
-                </div>`;
-            }).join('');
+            renderAdsLibPage();
 
             // 自检：数据有、卡片却为 0 → 多数是前端资源版本错配（HTML/CSS 是旧的），给出可执行提示
             if (!grid.children.length && !opts.hint) {
@@ -588,21 +686,7 @@
                         + '／清除站点数据后重新登录；若已是最新版本仍为空，请把此提示反馈给开发者';
                 }
             }
-            // 异步加载缩略图；缺失时给出明确占位与提示（历史本子可能没有备份图）
-            let missing = 0;
-            await Promise.all($$('#ads-lib-grid .ads-thumb').map(async (img) => {
-                try {
-                    // 用不含 "ads" 的短路径：uBlock 等拦截器常按 URL 关键词拦 /ads/
-                    img.src = await authedBlobUrl(`api/al/preview/${img.dataset.sha1}`);
-                } catch (err) {
-                    missing++;
-                    img.classList.add('ads-thumb-missing');
-                    img.alt = '无预览图';
-                }
-            }));
-            if (missing && hint && canFetch && !opts.hint) {
-                hint.textContent = `⚠ ${missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从 nhentai 重新抓取`;
-            }
+            // 缩略图由 IntersectionObserver 懒加载（见 observeAdsThumbs）：进入视口前 200px 才逐张请求
         } catch (e) {
             const hint = $('#ads-lib-hint');
             if (hint) {
@@ -929,7 +1013,23 @@
             }
         });
         $('#btn-ads-jobs-refresh').addEventListener('click', loadAdsJobs);
-        $('#btn-ads-lib-refresh').addEventListener('click', loadAdsLibrary);
+        $('#btn-ads-lib-refresh').addEventListener('click', () => loadAdsLibrary());
+
+        // 广告图库分页：委托到 section（兼容旧版 HTML 里还没有 #ads-lib-pager 容器的情况）
+        const adsLibSection = $('#view-ads-library');
+        if (adsLibSection) {
+            adsLibSection.addEventListener('click', (e) => {
+                const btn = e.target.closest('#ads-lib-pager button[data-page]');
+                if (!btn || btn.disabled) return;
+                const totalPages = Math.max(1, Math.ceil(adsLibState.items.length / adsLibState.pageSize));
+                let p = adsLibState.page;
+                if (btn.dataset.page === 'prev') p--;
+                else if (btn.dataset.page === 'next') p++;
+                else p = parseInt(btn.dataset.page, 10) || 1;
+                adsLibState.page = Math.min(Math.max(1, p), totalPages);
+                renderAdsLibPage();
+            });
+        }
 
         // 测试 nhentai API Key（v2 /api/v2/user 需认证：有效=200，无效=401）
         const nhTestBtn = $('#btn-nh-test');
