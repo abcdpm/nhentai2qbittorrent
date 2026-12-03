@@ -116,6 +116,17 @@ class Config {
             this.data.apiUrlTemplate = '';
             this.save();
         }
+        // 数据迁移：用户（或浏览器自动填充）可能把 nhentai API Key（nhk_xxx）误填进「v2 API 模板」框，
+        // 这会让服务端 fetch('nhk_xxx') 直接抛 "Failed to parse URL"，导致元数据补取全部失败。
+        // 这里把明显的 Key 搬到 nhApiKey 并清空模板；其它非 URL 值也一律清空（回退官方 v2）。
+        const tplRaw = String(this.data.apiUrlTemplate || '').trim();
+        if (tplRaw && !/^https?:\/\//i.test(tplRaw)) {
+            if (/^nhk[_-]?[A-Za-z0-9_-]{8,}$/.test(tplRaw) && !String(this.data.nhApiKey || '').trim()) {
+                this.data.nhApiKey = tplRaw;
+            }
+            this.data.apiUrlTemplate = '';
+            this.save();
+        }
     }
 
     all() {

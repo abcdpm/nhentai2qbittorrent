@@ -16,7 +16,7 @@ const { TaskStore } = require('../src/store');
 const { Downloader, magicBlob, sniffMagic, lrrUploadIntervalMs, withLrrThrottle } = require('../src/downloader');
 const { QueueManager, FinalizeWorker } = require('../src/queue');
 const { createHandler } = require('../src/api');
-const { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta } = require('../src/nhentai');
+const { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, resolveApiTemplate, V2_GALLERIES_TEMPLATE } = require('../src/nhentai');
 const { galleryFolderName, sanitizeFileName } = require('../src/util');
 const { readZipEntries, extractZipEntry, crc32, numericNameCompare, createZipFromDir } = require('../src/zip');
 const { StateStore } = require('../src/state');
@@ -2808,6 +2808,39 @@ test('fetch-previews：图库无该 gid 页码时返回 400 并带可定位诊�
         await env.queue.stop();
         mock.close();
     }
+});
+test('配置防呆：API Key 误填进「v2 API 模板」框会被自动迁移到 nhApiKey', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nh-keymig-'));
+    const KEY = 'nhk_abcdEFGH1234567890abcdef';
+    fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ apiUrlTemplate: KEY }), 'utf8');
+    const cfg = new Config(tmp);
+    assert.strictEqual(cfg.get('apiUrlTemplate'), '', '「v2 API 模板」应被清空');
+    assert.strictEqual(cfg.get('nhApiKey'), KEY, 'API Key 应被迁移到 nhApiKey');
+    const saved = JSON.parse(fs.readFileSync(path.join(tmp, 'config.json'), 'utf8'));
+    assert.strictEqual(saved.apiUrlTemplate, '', '迁移结果应持久化（模板清空）');
+    assert.strictEqual(saved.nhApiKey, KEY, '迁移结果应持久化（Key 写入）');
+
+    // 已有 nhApiKey 时不能被覆盖
+    fs.writeFileSync(path.join(tmp, 'config.json'),
+        JSON.stringify({ apiUrlTemplate: KEY, nhApiKey: 'nhk_existing_key_123456' }), 'utf8');
+    const cfg2 = new Config(tmp);
+    assert.strictEqual(cfg2.get('nhApiKey'), 'nhk_existing_key_123456', '已有 Key 时不应被覆盖');
+    assert.strictEqual(cfg2.get('apiUrlTemplate'), '', '非法模板仍应被清空');
+});
+
+test('v2 模板防呆：形如 API Key 的值不会拼进 fetch URL（回退官方 v2）', async () => {
+    const warns = [];
+    const logger = { warn: m => warns.push(String(m)) };
+    const stub = v => ({ get: k => (k === 'apiUrlTemplate' ? v : undefined) });
+
+    assert.strictEqual(resolveApiTemplate(stub('nhk_abcdEFGH1234567890'), logger),
+        V2_GALLERIES_TEMPLATE, '形如 Key 的模板应回退官方 v2（否则 fetch 会抛 Failed to parse URL）');
+    assert.ok(/API Key 填错了框/.test(warns.join('\n')), '应提示 Key 填错了框');
+    assert.strictEqual(resolveApiTemplate(stub(''), logger), V2_GALLERIES_TEMPLATE, '留空应使用官方 v2');
+    assert.strictEqual(resolveApiTemplate(stub('nhentai.net/api/v2/galleries/{gid}'), logger),
+        V2_GALLERIES_TEMPLATE, '缺少协议的地址也应回退（否则同样是解析失败）');
+    assert.strictEqual(resolveApiTemplate(stub('https://example.com/api/{gid}'), logger),
+        'https://example.com/api/{gid}', '合法模板应原样使用');
 });
 
 

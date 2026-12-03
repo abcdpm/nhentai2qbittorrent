@@ -178,9 +178,11 @@ async function fetchMetaFromHtml(gid, config, logger) {
     return meta;
 }
 
-/** 源2（备用）：官方 JSON API */
+/** 源2（备用）：自定义 JSON API（仅在显式配置了 http(s) 模板时可用） */
 async function fetchMetaFromApi(gid, config, logger) {
-    const url = String(config.get('apiUrlTemplate')).replace('{gid}', encodeURIComponent(gid));
+    const raw = String(config.get('apiUrlTemplate') || '').trim();
+    if (!/^https?:\/\//i.test(raw)) throw new Error('未配置可用的 JSON API 模板');
+    const url = raw.replace('{gid}', encodeURIComponent(gid));
     const res = await requestGet(url, config, logger, true);
     let json;
     try { json = await res.json(); } catch (e) { throw new Error('API 响应不是 JSON'); }
@@ -192,6 +194,23 @@ async function fetchMetaFromApi(gid, config, logger) {
 /** 官方 v2 API 默认模板：详情页 HTML 已被 Cloudflare 托管挑战，v2 是唯一稳定来源 */
 const V2_GALLERIES_TEMPLATE = 'https://nhentai.net/api/v2/galleries/{gid}';
 let V2_LAST_CALL = 0;
+
+/**
+ * 解析「v2 API 模板」设置项。
+ * 该设置曾被用户/浏览器自动填充误填成 nhentai API Key（nhk_xxx），
+ * 直接拼进 fetch() 会抛 "Failed to parse URL from nhk_xxx"，导致元数据补取全线失败。
+ * 因此这里做运行期防呆：非 http(s):// 开头一律视为未配置，回退官方 v2 模板。
+ */
+function resolveApiTemplate(config, logger) {
+    const raw = String(config.get('apiUrlTemplate') || '').trim();
+    if (!raw) return V2_GALLERIES_TEMPLATE;
+    if (/^https?:\/\//i.test(raw)) return raw;
+    if (logger) {
+        logger.warn(`设置项「v2 API 模板」不是合法 URL（${raw.slice(0, 16)}…），已忽略并回退官方 v2 API；`
+            + (String(raw).startsWith('nhk_') ? '看起来是把 API Key 填错了框，请填到「nhentai API Key」' : '请填写 http(s):// 开头的地址'));
+    }
+    return V2_GALLERIES_TEMPLATE;
+}
 
 /** v2 API 节流：匿名 20 次/分钟 → 3.2s；带 API Key 45 次/分钟 → 1.5s（可用 nhApiMinIntervalMs 覆盖） */
 async function v2Throttle(config) {
@@ -302,7 +321,7 @@ async function fetchGalleryMeta(gid, config, logger) {
 
     const apiDisabled = config.get('nhApiDisabled') === true;
     if (!apiDisabled) {
-        const tpl = String(config.get('apiUrlTemplate') || '').trim() || V2_GALLERIES_TEMPLATE;
+        const tpl = resolveApiTemplate(config, logger);
         try {
             return await fetchMetaFromV2(gid, config, logger, tpl);
         } catch (e) {
@@ -330,4 +349,4 @@ async function fetchGalleryMeta(gid, config, logger) {
     throw err;
 }
 
-module.exports = { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, verifyApiKey, hasExtraneousAdsTag, RateLimitError, TYPE_MAP };
+module.exports = { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, verifyApiKey, hasExtraneousAdsTag, RateLimitError, TYPE_MAP, resolveApiTemplate, V2_GALLERIES_TEMPLATE };

@@ -635,6 +635,25 @@
         patch.lrrDeleteZipAfterUpload = $('#set-lrrDeleteZipAfterUpload').checked;
         patch.preferCoverHost = $('#set-preferCoverHost').checked;
         patch.cdnBaseUrls = $('#set-cdnBaseUrls').value.split('\n').map(v => v.trim()).filter(Boolean);
+
+        // 防呆：浏览器自动填充 / 手误常把 API Key 填进「v2 API 模板」框，
+        // 会让服务端 fetch('nhk_xxx') 直接解析失败、导致元数据补取全挂 —— 这里自动搬回正确字段。
+        const tplVal = String(patch.apiUrlTemplate || '').trim();
+        if (tplVal && !/^https?:\/\//i.test(tplVal)) {
+            let moved = false;
+            if (/^nhk[_-]?[A-Za-z0-9_-]{8,}$/.test(tplVal) && !String(patch.nhApiKey || '').trim()) {
+                patch.nhApiKey = tplVal;
+                const keyEl = $('#set-nhApiKey');
+                if (keyEl) keyEl.value = tplVal;
+                moved = true;
+            }
+            patch.apiUrlTemplate = '';
+            const tplEl = $('#set-apiUrlTemplate');
+            if (tplEl) tplEl.value = '';
+            toast(moved
+                ? '检测到 API Key 被填进了「v2 API 模板」框，已自动移到「nhentai API Key」'
+                : '「v2 API 模板」必须是 http(s):// 开头的地址，已清空（将使用官方 v2 API）', 'err');
+        }
         try {
             await api('/api/settings', { method: 'PUT', body: { settings: patch } });
             $('#settings-msg').textContent = '✓ 已保存 ' + new Date().toLocaleTimeString();
