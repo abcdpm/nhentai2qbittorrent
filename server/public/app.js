@@ -535,7 +535,9 @@
         } catch (err) {
             adsLibState.missing++;
             img.classList.add('ads-thumb-missing');
-            img.alt = '无预览图';
+            // 不显示"无预览图"文字（破坏美观）：留空 alt，改用图标占位 + 悬停说明
+            img.alt = '';
+            img.title = '本地无该广告图备份（可点下方「🔄 补全此图」重新抓取）';
             const hint = $('#ads-lib-hint');
             if (hint && adsLibState.canFetch && !adsLibState.hintLock) {
                 hint.textContent = `⚠ 本页 ${adsLibState.missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从 nhentai 重新抓取`;
@@ -565,7 +567,7 @@
             : `<span class="btn small ghost is-ph" aria-hidden="true">🔄 补全此图</span>`;
         return `
             <div class="ads-item ${it.pending ? 'is-pending' : ''}">
-                <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="无预览图" loading="lazy">
+                <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="" loading="lazy">
                 <div class="ads-meta">
                     <span><code>${esc(String(it.sha1).slice(0, 10))}…</code></span>
                     <span class="${it.pending ? 'tag-pending' : 'tag-ad'}">${it.pending ? '疑似' : '已确认 ' + it.hits}</span>

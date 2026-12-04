@@ -1804,10 +1804,10 @@ function buildAdSample(dir, spec) {
     return files.map((f, i) => adfilter.probePage(dir, f, i + 1));
 }
 
-test('广告页识别：脱敏尺寸档案回归（六份真实样例的尺寸序列）', () => {
+test('广告页识别：脱敏尺寸档案回归（九份真实样例的尺寸序列）', () => {
     const fixturePath = path.join(__dirname, 'fixtures', 'ads', 'size-profiles.json');
     const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
-    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 6, '脱敏档案应至少含 6 份尺寸序列');
+    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 9, '脱敏档案应至少含 9 份尺寸序列');
     for (const prof of fixture.profiles) {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-prof-'));
         try {

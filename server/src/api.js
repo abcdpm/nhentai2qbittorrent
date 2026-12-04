@@ -548,13 +548,25 @@ function createHandler(ctx) {
                     gids: [...new Set((rec.pages || []).map(p => String(p).split(':')[0]))],
                     pages: (rec.pages || []).slice(-20),
                     lastSeen: rec.lastSeen || null
-                })).sort((a, b) => (a.pending === b.pending ? b.hits - a.hits : (a.pending ? 1 : -1)));
+                })).sort((a, b) => {
+                    // 按「最后一次命中时间」倒序（≈ 该本下载/清理完成的时间，最新 → 最旧）；
+                    // 同一时间再按命中次数降序，保证顺序稳定可复现
+                    const ta = a.lastSeen ? Date.parse(a.lastSeen) : 0;
+                    const tb = b.lastSeen ? Date.parse(b.lastSeen) : 0;
+                    if (tb !== ta) return tb - ta;
+                    return b.hits - a.hits;
+                });
                 const phashItems = (lib.data.phash || []).map(rec => ({
                     phash: rec.h,
                     hits: rec.hits || 0,
                     gids: rec.gids || [],
                     lastSeen: rec.lastSeen || null
-                })).sort((a, b) => b.hits - a.hits);
+                })).sort((a, b) => {
+                    const ta = a.lastSeen ? Date.parse(a.lastSeen) : 0;
+                    const tb = b.lastSeen ? Date.parse(b.lastSeen) : 0;
+                    if (tb !== ta) return tb - ta;
+                    return b.hits - a.hits;
+                });
                 sendJson(res, 200, { ok: true, library: lib.summary(), items, phashItems });
                 return;
             }

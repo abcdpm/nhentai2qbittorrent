@@ -297,10 +297,31 @@ function scorePage(p, base) {
     const sig = [];
     let score = 0;
 
-    // 宽度门控与偏离：后面判断"横版豁免"也要用到，这里先算好
+    // 宽度/高度门控与偏离比率：横版豁免、形态豁免都要用到，先统一算好
     const wGated = p.w > 0 && base.wMode.v && base.wMode.share >= base.opts.dimShareMin;
+    const hGated = p.h > 0 && base.hMode.v && base.hMode.share >= base.opts.dimShareMin;
     const wDev = wGated ? Math.abs(p.w - base.wMode.v) / base.wMode.v : 0;
-    if (wGated && wDev > base.opts.widthDev) { score += 0.5; sig.push(`w:${wDev.toFixed(2)}`); }
+    const hDev = hGated ? Math.abs(p.h - base.hMode.v) / base.hMode.v : 0;
+    const rfW = wGated ? p.w / base.wMode.v : 0;
+    const rfH = hGated ? p.h / base.hMode.v : 0;
+
+    // 形态豁免：同版式的"正文变体"，不是广告
+    // ① 等比缩放：宽高比与正文完全一致，只是整体放大/缩小（高清重制页、加页封面）
+    //    实测 387937：1280/1111 = 1.1521 与 1790/1554 = 1.1519（相对差 0.017%）；388462：相对差 0.013%
+    // ② 整数倍跨页：宽度与正文一致、高度正好是众数的 2~3 倍（双页拼一页）
+    //    实测 495151：1280x1791 vs 众数 1280x895 → 高度比值 2.0011（偏差 0.055%）
+    // 容差取 0.5%：真实的等比/整数倍关系精度在 0.1% 量级，而普通广告与正文的宽高比差异普遍 >1%
+    // （例：800x1100 与 1280x1800 的比值差 2.2%，不应视为同版式）。
+    // 广告页极少恰好满足这两种几何关系；即使满足，二维码/指纹库/ext 信号仍然生效。
+    let shapeExempt = false;
+    if (wGated && hGated) {
+        const near = (a, b) => Math.abs(a - b) <= 0.005 * Math.max(Math.abs(a), Math.abs(b), 1e-9);
+        const hRound = Math.round(rfH);
+        if (near(rfW, rfH)) shapeExempt = true;                                        // 等比缩放
+        else if (near(rfW, 1) && (hRound === 2 || hRound === 3) && near(rfH, hRound)) shapeExempt = true; // 整数倍跨页
+    }
+
+    if (wGated && wDev > base.opts.widthDev && !shapeExempt) { score += 0.5; sig.push(`w:${wDev.toFixed(2)}`); }
 
     // 横版页（漫画常见的跨页正文）豁免高度信号：
     // 这类页高度天然远小于竖版正文，h 偏离对它没有判别意义 —— 实测「46 页 / 末 7 页广告」的样本里
@@ -311,10 +332,8 @@ function scorePage(p, base) {
     const landscape = p.w > 0 && p.h > 0 && p.w > p.h;
     const widthMatchesBody = wGated && wDev <= base.opts.widthDev;
     const landscapeExempt = !!base.opts.allowLandscapeExempt && landscape && widthMatchesBody;
-    const hGated = p.h > 0 && base.hMode.v && base.hMode.share >= base.opts.dimShareMin;
-    if (hGated && !landscapeExempt) {
-        const dev = Math.abs(p.h - base.hMode.v) / base.hMode.v;
-        if (dev > base.opts.heightDev) { score += 0.5; sig.push(`h:${dev.toFixed(2)}`); }
+    if (hGated && !landscapeExempt && !shapeExempt) {
+        if (hDev > base.opts.heightDev) { score += 0.5; sig.push(`h:${hDev.toFixed(2)}`); }
     }
 
     if (p.libHit === 'sha1') { score = 1; sig.push('sha1'); }
