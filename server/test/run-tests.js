@@ -1804,10 +1804,10 @@ function buildAdSample(dir, spec) {
     return files.map((f, i) => adfilter.probePage(dir, f, i + 1));
 }
 
-test('广告页识别：脱敏尺寸档案回归（四份真实样例的尺寸序列）', () => {
+test('广告页识别：脱敏尺寸档案回归（六份真实样例的尺寸序列）', () => {
     const fixturePath = path.join(__dirname, 'fixtures', 'ads', 'size-profiles.json');
     const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
-    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 4, '脱敏档案应至少含 4 份尺寸序列');
+    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 6, '脱敏档案应至少含 6 份尺寸序列');
     for (const prof of fixture.profiles) {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-prof-'));
         try {
@@ -1825,6 +1825,29 @@ test('广告页识别：脱敏尺寸档案回归（四份真实样例的尺寸�
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }
+    }
+});
+
+test('广告页识别：与正文同尺寸的广告页二维码漏检时，gap 机制仍能救回（防回归）', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-qr-gap-'));
+    try {
+        // 用脱敏档案 sample-f 的尺寸序列：正文 1280x1795，末尾 7 页广告，
+        // 其中第 32、36 页与正文同尺寸，只能靠二维码识别。
+        const fixturePath = path.join(__dirname, 'fixtures', 'ads', 'size-profiles.json');
+        const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+        const prof = fixture.profiles.find(x => x.id === 'sample-f');
+        assert.ok(prof, '应存在 sample-f 脱敏档案');
+        const pages = buildAdSample(dir, prof.pages);
+        // 模拟线上环境（依赖版本/图片质量）导致第 32 页二维码漏检
+        const qrPages = (prof.qrPages || []).filter(n => n !== 32);
+        for (const p of pages) {
+            if (qrPages.includes(p.n)) p.qr = true;
+        }
+        const r = adfilter.scanPages({ gid: 'sample-f', pages, opts: { mode: 'detect', hasAdsTag: true } });
+        assert.deepStrictEqual(r.removed, prof.expectRemove,
+            `第 32 页二维码漏检时应靠 gap 机制救回全部 7 页，实际 ${r.removed.join(',') || '无'}`);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 

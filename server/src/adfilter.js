@@ -297,11 +297,22 @@ function scorePage(p, base) {
     const sig = [];
     let score = 0;
 
-    if (p.w > 0 && base.wMode.v && base.wMode.share >= base.opts.dimShareMin) {
-        const dev = Math.abs(p.w - base.wMode.v) / base.wMode.v;
-        if (dev > base.opts.widthDev) { score += 0.5; sig.push(`w:${dev.toFixed(2)}`); }
-    }
-    if (p.h > 0 && base.hMode.v && base.hMode.share >= base.opts.dimShareMin) {
+    // 宽度门控与偏离：后面判断"横版豁免"也要用到，这里先算好
+    const wGated = p.w > 0 && base.wMode.v && base.wMode.share >= base.opts.dimShareMin;
+    const wDev = wGated ? Math.abs(p.w - base.wMode.v) / base.wMode.v : 0;
+    if (wGated && wDev > base.opts.widthDev) { score += 0.5; sig.push(`w:${wDev.toFixed(2)}`); }
+
+    // 横版页（漫画常见的跨页正文）豁免高度信号：
+    // 这类页高度天然远小于竖版正文，h 偏离对它没有判别意义 —— 实测「46 页 / 末 7 页广告」的样本里
+    // 第 39 页是同宽横版正文（1280x975 vs 正文 1280x1779），旧逻辑因为 h 偏离 0.45 拿到 0.5 分，
+    // 又被"连片弱连接"吸附进广告块而误删。
+    // 豁免前需确认「该本广告块本身不是横版形态」（allowLandscapeExempt，由 scanPages 预判）：
+    // 有些汉化组的广告就是横幅（如 800x500 / 1280x905），此时横版页是广告，不能豁免。
+    const landscape = p.w > 0 && p.h > 0 && p.w > p.h;
+    const widthMatchesBody = wGated && wDev <= base.opts.widthDev;
+    const landscapeExempt = !!base.opts.allowLandscapeExempt && landscape && widthMatchesBody;
+    const hGated = p.h > 0 && base.hMode.v && base.hMode.share >= base.opts.dimShareMin;
+    if (hGated && !landscapeExempt) {
         const dev = Math.abs(p.h - base.hMode.v) / base.hMode.v;
         if (dev > base.opts.heightDev) { score += 0.5; sig.push(`h:${dev.toFixed(2)}`); }
     }
@@ -394,7 +405,16 @@ function scanPages({ gid, pages, opts }) {
             bppMed: median(body.map(p => p.bpp)),
             opts: o
         };
-        scored = list.slice(n - win).map(p => scorePage(p, base));
+        const winPages = list.slice(n - win);
+        // 预判：窗口内是否已有"横版强广告"（横幅类广告形态，如 800x500 / 1280x905）。
+        // 有 → 该本广告本身就是横版，横版页不豁免高度信号；
+        // 没有 → 同宽横版页更可能是跨页正文（如 1280x975 vs 正文 1280x1779），豁免其高度信号。
+        const rawScored = winPages.map(p => scorePage(p, base));
+        const hasLandscapeAd = rawScored.some(p => p.score >= minScore && p.w > 0 && p.h > 0 && p.w > p.h);
+        const scoreBase = hasLandscapeAd
+            ? base
+            : Object.assign({}, base, { opts: Object.assign({}, o, { allowLandscapeExempt: true }) });
+        scored = winPages.map(p => scorePage(p, scoreBase));
         const sel = selectChain(scored, { minScore, chainScore: o.chainScore, gapTolerance: o.gapTolerance });
         scored.forEach((p, i) => { p.selected = sel[i]; });
 
