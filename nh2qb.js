@@ -191,6 +191,20 @@
      * .pretty-format → h2/h1.title → og:title → document.title。
      * 用 textContent（innerText 对隐藏元素返回空串，是标题丢失、zip 被命名成 "gid [gid]" 的根源）。
      */
+    /**
+     * 「错误页标题」判定：nhentai 的外链确认页（"You're leaving nhentai"）、
+     * Cloudflare 挑战页（"Just a moment..."）、纯站名、gid 占位 → 都视为无效标题。
+     * 命中时 extractPageTitle 返回空串，由推送流程用 meta.title 回填。
+     */
+    function isBadTitle(t) {
+        const s = String(t == null ? '' : t).trim();
+        if (!s) return true;
+        return /^you'?re leaving/i.test(s)
+            || /^(just a moment|attention required|access denied|verify you are human|checking your browser)/i.test(s)
+            || /^nhentai(\s*[|｜\-–—]\s*.*)?$/i.test(s)
+            || /^gallery-\d+$/i.test(s);
+    }
+
     function extractPageTitle() {
         const pick = (sel) => {
             const el = document.querySelector(sel);
@@ -201,12 +215,14 @@
             const el = document.querySelector('meta[property="og:title"]');
             return el ? decodeEntities(el.getAttribute('content') || '').replace(/\s+/g, ' ').trim() : '';
         };
-        return pick('#info h2 .pretty-format') || pick('#info h2.title') || pick('#info h2')
+        const t = pick('#info h2 .pretty-format') || pick('#info h2.title') || pick('#info h2')
             || pick('#info h1 .pretty-format') || pick('#info h1.title') || pick('#info h1')
             || pick('h2.title') || pick('h1.title')
             || fromMeta().replace(/\s*\|?\s*nhentai.*$/i, '').trim()
             || (document.title || '').replace(/\s*[-|]\s*nhentai.*$/i, '').trim()
             || '';
+        // 抓成「外链确认页 / CF 挑战页」时返回空串 → 调用方回退 meta.title
+        return isBadTitle(t) ? '' : t;
     }
     const WINDOWS_RESERVED = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
     function utf8Len(s) { let n = 0; for (const ch of String(s)) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; } return n; }

@@ -102,8 +102,25 @@ function parseRetryAfter(res) {
     return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+/**
+ * 「错误页标题」判定：抓到的不是本子标题时返回 true。
+ * 典型来源：nhentai 的外链确认页（"You're leaving nhentai"）、Cloudflare 挑战页
+ * （"Just a moment..."）、纯站名（"nhentai"）、或 gid 占位（"gallery-123456"）。
+ * 命中时应回退到 meta.title（v2 API 的正确标题）或 gid 占位，避免把
+ * 文件夹/压缩包命名成 "You're leaving nhentai [648022]" 这类错误名字。
+ */
+function isBadTitle(t) {
+    const s = String(t == null ? '' : t).trim();
+    if (!s) return true;
+    return /^you'?re leaving/i.test(s)
+        || /^(just a moment|attention required|access denied|verify you are human|checking your browser)/i.test(s)
+        || /^nhentai(\s*[|｜\-–—]\s*.*)?$/i.test(s)
+        || /^gallery-\d+$/i.test(s);
+}
+
 module.exports = {
     sleep,
+    isBadTitle,
     uuid,
     nowIso,
     sanitizeFileName,

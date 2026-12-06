@@ -1,6 +1,6 @@
 'use strict';
 const path = require('path');
-const { sleep, uuid, nowIso, galleryFolderName, stripTags } = require('./util');
+const { sleep, uuid, nowIso, galleryFolderName, stripTags, isBadTitle } = require('./util');
 
 // finalizing：下载已完成、正在执行收尾（广告清理 / 压缩 / 上传 LRR）——视作活动任务
 const ACTIVE_STATUSES = ['queued', 'downloading', 'finalizing'];
@@ -163,10 +163,12 @@ class QueueManager {
             if (!/^\d+$/.test(gid)) { skipped.push({ gid, reason: 'gid 无效' }); continue; }
 
             // 标题优先级：推送标题 > 元数据标题 > gid 兜底。
-            // 与 gid 相同的占位标题视为无效（DOM 提取失败时前端会回退成 gid），改用元数据标题。
+            // 无效标题（与 gid 相同的占位 / 外链提示页 "You're leaving nhentai" / CF 挑战页）一律视为空，
+            // 改用下一级来源，避免文件夹与 zip 被命名成错误标题。
             const t1 = sanitizeTitle(raw.title);
             const t2 = sanitizeTitle(raw.meta && raw.meta.title);
-            const title = (t1 && t1 !== gid ? t1 : (t2 && t2 !== gid ? t2 : gid));
+            const ok = v => !!v && v !== gid && !isBadTitle(v);
+            const title = ok(t1) ? t1 : (ok(t2) ? t2 : gid);
             const incMeta = sanitizeMeta(raw.meta, gid);
 
             const all = this.store.findByGid(gid);
@@ -176,7 +178,7 @@ class QueueManager {
                 // 顺带自愈标题/文件夹名；否则照旧跳过。
                 if (!existing.meta && incMeta && ACTIVE_STATUSES.includes(existing.status)) {
                     existing.meta = incMeta;
-                    if (title !== gid && (!existing.title || existing.title === gid)) {
+                    if (title !== gid && (!existing.title || existing.title === gid || isBadTitle(existing.title))) {
                         existing.title = title;
                         const hasDone = (existing.pages || []).some(p => p.status === 'done');
                         if (!hasDone) existing.folder = galleryFolderName(title, gid);

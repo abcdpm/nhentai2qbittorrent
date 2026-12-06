@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { sleep, parseRetryAfter, formatBytes, nowIso, galleryFolderName } = require('./util');
+const { sleep, parseRetryAfter, formatBytes, nowIso, galleryFolderName, isBadTitle } = require('./util');
 const { fetchGalleryMeta } = require('./nhentai');
 const { createZipFromDir, readZipEntries } = require('./zip');
 const adfilter = require('./adfilter');
@@ -414,9 +414,11 @@ class Downloader {
             log(`元数据: media_id=${meta.mediaId}, ${meta.numPages} 页, 标题=${task.title}`);
         }
         const meta = task.meta;
-        // 标题自愈：推送时标题解析失败（title 回退成 gid）的场景在此修正，
-        // 并在尚无已下载页面时重算文件夹名（避免 zip 被命名成 "gid [gid].zip"；续传不打断）
-        if (meta.title && !/^gallery-/.test(meta.title) && (!task.title || task.title === task.gid)) {
+        // 标题自愈：推送时标题解析失败（title 为空 / 回退成 gid / 抓成错误页标题）的场景在此修正，
+        // 并在尚无已下载页面时重算文件夹名（避免 zip 被命名成 "gid [gid].zip" 或
+        // "You're leaving nhentai [648022].zip"；续传不打断）
+        if (meta.title && !/^gallery-/.test(meta.title) &&
+            (!task.title || task.title === task.gid || isBadTitle(task.title))) {
             task.title = meta.title;
             const hasDone = (task.pages || []).some(p => p.status === 'done');
             if (!hasDone) task.folder = galleryFolderName(task.title, task.gid);

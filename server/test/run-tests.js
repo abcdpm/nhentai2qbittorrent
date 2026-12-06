@@ -17,7 +17,7 @@ const { Downloader, magicBlob, sniffMagic, lrrUploadIntervalMs, withLrrThrottle 
 const { QueueManager, FinalizeWorker } = require('../src/queue');
 const { createHandler } = require('../src/api');
 const { parseGalleryHtml, parseGalleryApi, fetchGalleryMeta, resolveApiTemplate, V2_GALLERIES_TEMPLATE } = require('../src/nhentai');
-const { galleryFolderName, sanitizeFileName } = require('../src/util');
+const { galleryFolderName, sanitizeFileName, isBadTitle } = require('../src/util');
 const { readZipEntries, extractZipEntry, crc32, numericNameCompare, createZipFromDir } = require('../src/zip');
 const { StateStore } = require('../src/state');
 const { FolderJanitor } = require('../src/janitor');
@@ -1100,6 +1100,20 @@ test('「下载中」标记对账：云端标记保留 / 终态剪枝 / 24h TTL 
     }
 });
 
+test('isBadTitle：识别外链提示页 / CF 挑战页 / 纯站名 / gid 占位', () => {
+    const bad = ["You're leaving nhentai", "you're leaving", 'Just a moment...',
+        'Attention Required! | Cloudflare', 'Access denied', 'nhentai',
+        'gallery-123456', '', null, undefined, '   '];
+    for (const t of bad) {
+        assert.strictEqual(isBadTitle(t), true, `应判为无效标题: ${JSON.stringify(t)}`);
+    }
+    const good = ['[作者A] 正常标题', 'Some Gallery Title', 'Kimi no Na wa.',
+        'nhentai.net 相关作品', 'Café 少女', 'You are leaving me (title)'];
+    for (const t of good) {
+        assert.strictEqual(isBadTitle(t), false, `不应判为无效标题: ${JSON.stringify(t)}`);
+    }
+});
+
 test('标题兜底与自愈：meta.title 替代 gid 占位标题；下载启动时修正标题并重算文件夹', async () => {
     const mock = await createMockSite(GALLERY_1);
     const env = makeEnv(mock);
@@ -1111,6 +1125,14 @@ test('标题兜底与自愈：meta.title 替代 gid 占位标题；下载启动�
         }]);
         assert.strictEqual(r.added[0].title, '[作者A] 测试本子标题', 'gid 占位标题应被 meta.title 替代');
         assert.strictEqual(r.added[0].folder, '[作者A] 测试本子标题 [123001]');
+
+        // ①b 推送时抓到「外链提示页 / CF 挑战页」标题 → 视为无效，改用 meta.title
+        r = env.queue.enqueue([{
+            gid: '123004', title: "You're leaving nhentai",
+            meta: { title: '[作者B] 挑战页兜底', mediaId: '900002', numPages: 2, extMap: ['jpg', 'png'], coverHost: null }
+        }]);
+        assert.strictEqual(r.added[0].title, '[作者B] 挑战页兜底', '错误页标题（You\'re leaving…）应被 meta.title 替代');
+        assert.strictEqual(r.added[0].folder, '[作者B] 挑战页兜底 [123004]', '文件夹名不得出现 You\'re leaving nhentai');
 
         // ② 无任何标题 → gid 兜底（向后兼容）
         r = env.queue.enqueue([{ gid: '123002', title: '' }]);

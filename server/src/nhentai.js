@@ -1,5 +1,5 @@
 'use strict';
-const { stripTags, parseRetryAfter, sleep } = require('./util');
+const { stripTags, parseRetryAfter, sleep, isBadTitle } = require('./util');
 
 const TYPE_MAP = { j: 'jpg', p: 'png', g: 'gif', w: 'webp' };
 
@@ -42,6 +42,9 @@ function parseGalleryHtml(html, gid) {
         const og = html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]*)"/);
         if (og) title = stripTags(og[1]).replace(/\s*\|\s*nhentai.*$/i, '').trim();
     }
+    // 抓到的可能是「外链确认页 / CF 挑战页」的标题（如 "You're leaving nhentai"）→ 视为无效，
+    // 回退成 gallery-<gid> 占位，交由下载器的标题自愈（用 v2 API 的 meta.title）修正。
+    if (title && isBadTitle(title)) title = null;
     if (!title) title = `gallery-${gid}`;
 
     // nhentai 官方 tag「extraneous ads」= 本子含多余广告页（社区标注）。
