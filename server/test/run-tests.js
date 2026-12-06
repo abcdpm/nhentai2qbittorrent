@@ -244,6 +244,16 @@ const GALLERY_1 = {
     '123009': { mediaId: '900009', title: '[作者G] 后缀错位', types: ['p'] }
 };
 
+test('元数据解析：离开提示页（You\'re leaving nhentai）不得被当作本子标题', () => {
+    const html = `<!DOCTYPE html><html><head><title>You're leaving nhentai</title>
+        <meta property="og:title" content="You're leaving nhentai"></head>
+        <body><h1>You're leaving nhentai</h1></body></html>`;
+    const meta = parseGalleryHtml(html, '648022');
+    assert.strictEqual(meta.mediaId, null, '离开页不应解析出 media_id（上层据此判定抓取失败）');
+    assert.strictEqual(meta.title, 'gallery-648022', '无效标题应回退成 gallery-<gid> 占位，绝不能用离开页标题');
+    assert.ok(!/leaving/i.test(meta.title), '标题中不得残留 leaving');
+});
+
 test('元数据解析：media_id / num_pages / 后缀表 / 标题 / CDN 主机', () => {
     const html = `<div id="info"><h2 class="title">[作者A] 测试本子标题</h2></div>
         <script>"media_id":"900001","num_pages":3,"pages":[{"t":"j"},{"t":"p"},{"t":"w"}]</script>

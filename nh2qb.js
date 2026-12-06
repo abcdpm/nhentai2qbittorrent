@@ -206,6 +206,12 @@
     }
 
     function extractPageTitle() {
+        // 只在本子详情页（URL 为 /g/<id>/ 且存在 #info 容器）提取 DOM 标题。
+        // 在搜索页 / 首页 / 外链确认页（You're leaving nhentai）上直接返回空串，
+        // 交由 meta 请求与服务端兜底 —— 避免把页面标题当成「单层标题」本子的名字。
+        if (!/\/g\/\d+\/?(?:$|[?#])/.test(location.pathname) || !document.querySelector('#info')) {
+            return '';
+        }
         const pick = (sel) => {
             const el = document.querySelector(sel);
             if (!el) return '';
@@ -215,9 +221,10 @@
             const el = document.querySelector('meta[property="og:title"]');
             return el ? decodeEntities(el.getAttribute('content') || '').replace(/\s+/g, ' ').trim() : '';
         };
+        // 只用带 #info 前缀的选择器；无前缀的 pick('h1.title')/pick('h2.title') 会在
+        // 非详情页上命中任意标题（曾导致 "You're leaving nhentai [gid]" 这类错误命名）
         const t = pick('#info h2 .pretty-format') || pick('#info h2.title') || pick('#info h2')
             || pick('#info h1 .pretty-format') || pick('#info h1.title') || pick('#info h1')
-            || pick('h2.title') || pick('h1.title')
             || fromMeta().replace(/\s*\|?\s*nhentai.*$/i, '').trim()
             || (document.title || '').replace(/\s*[-|]\s*nhentai.*$/i, '').trim()
             || '';
@@ -695,6 +702,10 @@
             const t = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
             if (t) title = decodeEntities(t[1]).replace(/\s*[-|]\s*nhentai.*$/i, '').replace(/\s+/g, ' ').trim();
         }
+        // 抓到「外链确认页 / CF 挑战页」等无效标题 → 置空（标题以服务端 v2 API 为准）
+        if (title && isBadTitle(title)) title = null;
+        // 没有 media_id → 拿到的不是图集详情页（离开提示页 / 挑战页 / 404）→ 抛错触发重试
+        if (!mediaId) throw new Error('页面未包含 media_id（非图集详情页，可能是离开提示页或未过 Cloudflare 挑战）');
 
         let numPagesMatch = html.match(/"num_pages":\s*(\d+)/);
         if (numPagesMatch) numPages = parseInt(numPagesMatch[1], 10);
