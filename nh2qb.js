@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         nHentai → Local Image Scraper
 // @namespace    http://tampermonkey.net/
-// @version      5.12.1
+// @version      5.12.2
 // @description  直接提取高清原图下载；「推送到下载服务」自动附带元数据（media_id/Pages数），服务端纯CDN下载避开官方API限流；完整性校验/超时重传/多CDN轮询/WebP统一/自动压缩zip；下载完成自动标记已下载；文件夹格式：本子名 [本子id]
 // @author       Paccu
+// @updateURL    https://raw.githubusercontent.com/abcdpm/nhentai2qbittorrent/main/nh2qb.js
+// @downloadURL  https://raw.githubusercontent.com/abcdpm/nhentai2qbittorrent/main/nh2qb.js
 // @match        https://nhentai.net/g/*
 // @match        https://nhentai.net/
 // @match        https://nhentai.net/artist/*

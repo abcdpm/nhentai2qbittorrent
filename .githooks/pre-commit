@@ -1,0 +1,29 @@
+#!/bin/sh
+# ------------------------------------------------------------------
+# 自动为 nh2qb.js 递增 @version（最后一位 patch +1）
+# 触发条件：本次提交暂存区里包含 nh2qb.js，且存在 @version 行之外的实质改动
+# 安装一次即可：git config core.hooksPath .githooks
+# ------------------------------------------------------------------
+set -e
+
+FILE="nh2qb.js"
+[ -f "$FILE" ] || exit 0
+
+# 只有暂存了 nh2qb.js 才处理
+git diff --cached --name-only | grep -qx "$FILE" || exit 0
+
+# 若改动仅涉及 @version 行本身，说明是人工 bump，不重复递增
+changed=$(git diff --cached -U0 -- "$FILE" \
+    | grep -E '^[+-]' \
+    | grep -vE '^(\+\+\+|---)' \
+    | grep -v '@version' || true)
+[ -z "$changed" ] && exit 0
+
+cur=$(grep -m1 '@version' "$FILE" | sed -E 's/.*@version[[:space:]]+//' | tr -d '\r' | tr -d ' ')
+new=$(printf '%s' "$cur" | awk -F. -v OFS=. '{ $NF = $NF + 1; print }')
+[ -n "$new" ] && [ "$new" != "$cur" ] || exit 0
+
+sed -i.bak -E "0,/^\\/\\/ @version[[:space:]]+.*$/s//\\/\\/ @version      ${new}/" "$FILE"
+rm -f "${FILE}.bak"
+git add "$FILE"
+echo "[pre-commit] nh2qb.js @version: ${cur} -> ${new}"
