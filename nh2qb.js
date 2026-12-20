@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         nHentai → Local Image Scraper
 // @namespace    http://tampermonkey.net/
-// @version      5.12.2
+// @version      5.12.3
 // @description  直接提取高清原图下载；「推送到下载服务」自动附带元数据（media_id/Pages数），服务端纯CDN下载避开官方API限流；完整性校验/超时重传/多CDN轮询/WebP统一/自动压缩zip；下载完成自动标记已下载；文件夹格式：本子名 [本子id]
 // @author       Paccu
 // @updateURL    https://raw.githubusercontent.com/abcdpm/nhentai2qbittorrent/main/nh2qb.js
@@ -689,7 +689,11 @@
             html = await res.text();
         }
 
-        let mediaIdMatch = html.match(/"media_id":\s*"?(\d+)"?/) || html.match(/\/galleries\/(\d+)\//);
+        // 新版 UI（2026-12）：内联 JSON 被嵌在 JS 字符串里 → 引号带反斜杠转义（\" 或 \\"）。
+        // 生成「反转义视图」专供 JSON 字段正则使用（HTML 标签/属性仍用原文）。
+        const plain = /\\+"/.test(html) ? html.replace(/\\+"/g, '"') : html;
+
+        let mediaIdMatch = plain.match(/"media_id":\s*"?(\d+)"?/) || plain.match(/\/galleries\/(\d+)\//);
         if (mediaIdMatch) mediaId = mediaIdMatch[1];
 
         // 标题提取（DOM 提取失败时的兜底来源，随 meta 上传给服务端）
@@ -709,7 +713,7 @@
         // 没有 media_id → 拿到的不是图集详情页（离开提示页 / 挑战页 / 404）→ 抛错触发重试
         if (!mediaId) throw new Error('页面未包含 media_id（非图集详情页，可能是离开提示页或未过 Cloudflare 挑战）');
 
-        let numPagesMatch = html.match(/"num_pages":\s*(\d+)/);
+        let numPagesMatch = plain.match(/"num_pages":\s*(\d+)/);
         if (numPagesMatch) numPages = parseInt(numPagesMatch[1], 10);
         if (!numPages) {
             let pm = html.match(/pages%3A(\d+)/) || html.match(/Pages:[\s\S]*?<span class="name">(\d+)<\/span>/);
@@ -724,12 +728,18 @@
             imgHost = `i${tMatch[1]}.nhentai.net`;
         }
 
-        let pagesBlockMatch = html.match(/"pages":\s*\[(.*?)\]/);
+        let pagesBlockMatch = plain.match(/"pages":\s*\[([\s\S]*?)\]/);
         if (pagesBlockMatch) {
             let tMatches = [...pagesBlockMatch[1].matchAll(/"t":"([jpgw])"/g)];
             if (tMatches.length > 0) {
                 const typeMap = { 'j': 'jpg', 'p': 'png', 'g': 'gif', 'w': 'webp' };
                 extMap = tMatches.map(m => typeMap[m[1]]);
+            } else {
+                // 新版格式：无 "t"，pages[].path 自带后缀（如 galleries/4408856/1.webp）
+                const pMatches = [...pagesBlockMatch[1].matchAll(/"path":"[^"]*\.(jpg|jpeg|png|gif|webp)"/gi)];
+                if (pMatches.length > 0) {
+                    extMap = pMatches.map(m => { const e = m[1].toLowerCase(); return e === 'jpeg' ? 'jpg' : e; });
+                }
             }
         }
 

@@ -13,10 +13,14 @@ function parseGalleryHtml(html, gid) {
     let extMap = [];
     let coverHost = null;
 
-    const mediaMatch = html.match(/"media_id":\s*"?(\d+)"?/) || html.match(/\/galleries\/(\d+)\//);
+    // 新版 UI（2026-12）：内联 JSON 被嵌在 JS 字符串里 → 引号带反斜杠转义（\" 或 \\"）。
+    // 生成「反转义视图」专供 JSON 字段正则使用；HTML 标签/属性仍用原文。
+    const plain = /\\+"/.test(html) ? html.replace(/\\+"/g, '"') : html;
+
+    const mediaMatch = plain.match(/"media_id":\s*"?(\d+)"?/) || plain.match(/\/galleries\/(\d+)\//);
     if (mediaMatch) mediaId = mediaMatch[1];
 
-    const numMatch = html.match(/"num_pages":\s*(\d+)/);
+    const numMatch = plain.match(/"num_pages":\s*(\d+)/);
     if (numMatch) numPages = parseInt(numMatch[1], 10);
     if (!numPages) {
         const pm = html.match(/pages%3A(\d+)/) || html.match(/Pages:[\s\S]*?<span class="name">(\d+)<\/span>/);
@@ -29,10 +33,19 @@ function parseGalleryHtml(html, gid) {
         coverHost = 'https://' + coverMatch[2].replace(/^t/, 'i') + coverMatch[1].slice(coverMatch[2].length);
     }
 
-    const pagesBlock = html.match(/"pages":\s*\[(.*?)\]/);
+    const pagesBlock = plain.match(/"pages":\s*\[([\s\S]*?)\]/);
     if (pagesBlock) {
+        // 旧格式：pages[].t = 单字符类型（j/p/g/w）
         const tMatches = [...pagesBlock[1].matchAll(/"t":"([jpgw])"/g)];
-        if (tMatches.length > 0) extMap = tMatches.map(m => TYPE_MAP[m[1]] || 'jpg');
+        if (tMatches.length > 0) {
+            extMap = tMatches.map(m => TYPE_MAP[m[1]] || 'jpg');
+        } else {
+            // 新版格式：无 "t"，pages[].path 自带后缀（如 galleries/4408856/1.webp）
+            const pMatches = [...pagesBlock[1].matchAll(/"path":"[^"]*\.(jpg|jpeg|png|gif|webp)"/gi)];
+            if (pMatches.length > 0) {
+                extMap = pMatches.map(m => { const e = m[1].toLowerCase(); return e === 'jpeg' ? 'jpg' : e; });
+            }
+        }
     }
 
     let title = null;

@@ -390,6 +390,19 @@ function selectChain(scored, opts) {
     return selected;
 }
 
+/** 近似同尺寸最大组占比（±2% 容差贪心分组）——用于识别「同规格正文段」（彩页/附页/后记） */
+function approxSizeTopShare(pairs, tol = 0.02) {
+    const groups = [];
+    for (const [w, h] of pairs) {
+        if (!w || !h) continue;
+        const hit = groups.find(g => Math.abs(w - g.w) / g.w <= tol && Math.abs(h - g.h) / g.h <= tol);
+        if (hit) hit.c++; else groups.push({ w, h, c: 1 });
+    }
+    const total = groups.reduce((a, g) => a + g.c, 0);
+    if (!total) return 0;
+    return Math.max(...groups.map(g => g.c)) / total;
+}
+
 /**
  * 纯函数扫描（无 IO，便于单测）。
  * pages: [{ n, w, h, ext, bpp, sha1?, libHit?, qr? }]
@@ -448,6 +461,23 @@ function scanPages({ gid, pages, opts }) {
         removed = removed.slice(-o.maxRemove);
         const keep = new Set(removed);
         scored.forEach(p => { p.selected = keep.has(p.n); });
+    }
+
+    // 「同规格正文段」保护（实测 706414 误删 7 页）：
+    // 仅在【没有官方 extraneous ads 标签】时启用；若选中块没有任何 QR / 指纹库命中（纯尺寸分），
+    // 且块内「近似同尺寸」（±2%）最大组占比 ≥ 60% → 更像同规格的正文段（彩页/附页/后记：
+    // 如 706414 末尾 1028x1720 ×5 + 封底 1280x903），取消删除。
+    // 有 ads 标签（如 701535 回归用例）不启用该保护，保持原行为。
+    if (!hasTag && removed.length >= 3) {
+        const sel = scored.filter(p => p.selected);
+        const strongEvidence = sel.some(p => p.qr || p.libHit);
+        if (!strongEvidence) {
+            const share = approxSizeTopShare(sel.map(p => [p.w, p.h]));
+            if (share >= 0.6) {
+                removed = [];
+                scored.forEach(p => { p.selected = false; });
+            }
+        }
     }
 
     const mustKeep = Math.max(o.keepPages, Math.ceil(n / 2));

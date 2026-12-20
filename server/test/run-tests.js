@@ -254,6 +254,23 @@ test('元数据解析：离开提示页（You\'re leaving nhentai）不得被当
     assert.ok(!/leaving/i.test(meta.title), '标题中不得残留 leaving');
 });
 
+test('元数据解析：新版 UI 页面（转义内联 JSON + pages[].path 后缀、无 "t" 字段）', () => {
+    const json = '{"id":706461,"media_id":"4408856","num_pages":3,"pages":['
+        + '{"number":1,"path":"galleries/4408856/1.webp","width":1280,"height":1808},'
+        + '{"number":2,"path":"galleries/4408856/2.jpg"},'
+        + '{"number":3,"path":"galleries/4408856/3.png"}]}';
+    const escaped = json.replace(/"/g, '\\\\"');   // 新版：JSON 嵌在 JS 字符串里，引号带反斜杠转义
+    const html = `<div id="info"><h1 class="title">占位标题</h1><h2 class="title">占位副标题</h2></div>
+        <script>window.__DATA__ = "${escaped}";</script>
+        <img src="https://t3.nhentai.net/galleries/4408856/cover.webp">`;
+    const meta = parseGalleryHtml(html, '706461');
+    assert.strictEqual(meta.mediaId, '4408856');
+    assert.strictEqual(meta.numPages, 3, '转义 JSON 中的 num_pages 应可提取');
+    assert.deepStrictEqual(meta.extMap, ['webp', 'jpg', 'png'], '新版无 "t"，应从 pages[].path 后缀提取 extMap');
+    assert.strictEqual(meta.title, '占位标题', 'h1.title 仍应可提取标题');
+    assert.strictEqual(meta.coverHost, 'https://i3.nhentai.net');
+});
+
 test('元数据解析：media_id / num_pages / 后缀表 / 标题 / CDN 主机', () => {
     const html = `<div id="info"><h2 class="title">[作者A] 测试本子标题</h2></div>
         <script>"media_id":"900001","num_pages":3,"pages":[{"t":"j"},{"t":"p"},{"t":"w"}]</script>
@@ -1836,10 +1853,10 @@ function buildAdSample(dir, spec) {
     return files.map((f, i) => adfilter.probePage(dir, f, i + 1));
 }
 
-test('广告页识别：脱敏尺寸档案回归（九份真实样例的尺寸序列）', () => {
+test('广告页识别：脱敏尺寸档案回归（十份真实样例的尺寸序列）', () => {
     const fixturePath = path.join(__dirname, 'fixtures', 'ads', 'size-profiles.json');
     const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
-    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 9, '脱敏档案应至少含 9 份尺寸序列');
+    assert.ok(Array.isArray(fixture.profiles) && fixture.profiles.length >= 10, '脱敏档案应至少含 10 份尺寸序列');
     for (const prof of fixture.profiles) {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-prof-'));
         try {
@@ -1851,13 +1868,36 @@ test('广告页识别：脱敏尺寸档案回归（九份真实样例的尺寸�
                     if (prof.qrPages.includes(p.n)) p.qr = true;
                 }
             }
-            const r = adfilter.scanPages({ gid: prof.id, pages, opts: { mode: 'detect', hasAdsTag: true } });
+            const r = adfilter.scanPages({ gid: prof.id, pages, opts: { mode: 'detect', hasAdsTag: prof.hasAdsTag !== false } });
             assert.deepStrictEqual(r.removed, prof.expectRemove,
                 `${prof.id}: 应精确移除 ${prof.expectRemove.join(',')}，实际 ${r.removed.join(',') || '无'}`);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }
     }
+});
+
+test('广告判定：无 ads 标签 + 块内高一致性 + 无 QR/指纹 → 视为同规格正文段不删（706414）', () => {
+    // 仿 706414：封面 2 + 正文 34（1087x1512）+ 末段 6 页 1028x1720（近似同尺寸 5/7 ≈ 71%）+ 封底 1280x903
+    const pages = [];
+    let n = 0;
+    const add = (w, h, cnt = 1) => { for (let i = 0; i < cnt; i++) pages.push({ n: ++n, w, h, ext: 'webp', qr: false }); };
+    add(1280, 903, 2); add(1087, 1512, 34);
+    add(1028, 1720, 3); add(1078, 1720); add(1028, 1720); add(1029, 1720); add(1280, 903);
+    assert.strictEqual(pages.length, 43);
+
+    const r0 = adfilter.scanPages({ gid: 'x', pages, opts: { mode: 'detect', hasAdsTag: false } });
+    assert.deepStrictEqual(r0.removed, [], '无 ads 标签 + 无 QR/指纹 + 高一致性 → 不应删除');
+
+    // 同一数据带官方 extraneous ads 标签 → 保持原逻辑（仍删，保护 701535 等用例）
+    const r1 = adfilter.scanPages({ gid: 'x', pages, opts: { mode: 'detect', hasAdsTag: true } });
+    assert.ok(r1.removed.length >= 6, `有 ads 标签时应保持原行为（实际删 ${r1.removed.length} 页）`);
+
+    // 若块内出现 QR 强证据 → 不适用该保护
+    const pagesQr = pages.map(p => Object.assign({}, p));
+    pagesQr[36].qr = true;   // p37
+    const r2 = adfilter.scanPages({ gid: 'x', pages: pagesQr, opts: { mode: 'detect', hasAdsTag: false } });
+    assert.ok(r2.removed.length >= 6, `有 QR 强证据时应仍删（实际 ${r2.removed.length} 页）`);
 });
 
 test('广告页识别：与正文同尺寸的广告页二维码漏检时，gap 机制仍能救回（防回归）', () => {
