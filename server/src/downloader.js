@@ -594,28 +594,36 @@ class Downloader {
                         try {
                             const lrr = await uploadToLanraragi(zipPath, task, cfg, this.logger);
                             task.lrrUploaded = { arcid: (lrr && (lrr.arcid || lrr.id)) || null, at: nowIso() };
-                            // 「重下」场景：新上传成功且拿到新 arcid 后，删除 LRR 里被替换的旧版本（旧的误删版），
-                            // 避免同一本在 LANraragi 出现两份。删失败只告警，不影响任务。
-                            if (task.lrrOldArcid && task.lrrUploaded.arcid &&
-                                String(task.lrrOldArcid) !== String(task.lrrUploaded.arcid)) {
-                                try {
+                            // 「重下 / 误判广告重下」场景：新上传成功且拿到新 arcid 后，删除 LRR 里被替换的旧版本，
+                            // 避免同一本在 LANraragi 出现两份。旧 arcid 来源：lrrOldArcid（单）或 lrrOldArcids（数组）。
+                            {
+                                const oldList = [];
+                                if (task.lrrOldArcid) oldList.push(String(task.lrrOldArcid));
+                                if (Array.isArray(task.lrrOldArcids)) for (const a of task.lrrOldArcids) if (a) oldList.push(String(a));
+                                const newArcid = task.lrrUploaded.arcid ? String(task.lrrUploaded.arcid) : null;
+                                const targets = [...new Set(oldList)].filter(a => a && a !== newArcid);
+                                if (newArcid && targets.length) {
                                     const lrrBase = String(cfg.get('lrrUrl') || '').trim().replace(/\/+$/, '');
                                     const lrrHeaders = {};
                                     const lrrKey = String(cfg.get('lrrApiKey') || '').trim();
                                     if (lrrKey) lrrHeaders['Authorization'] = 'Bearer ' + Buffer.from(lrrKey, 'utf8').toString('base64');
-                                    const dr = await fetch(`${lrrBase}/api/archives/${encodeURIComponent(task.lrrOldArcid)}`, {
-                                        method: 'DELETE', headers: lrrHeaders, signal: AbortSignal.timeout(15000)
-                                    });
-                                    if (dr.ok) {
-                                        task.lrrOldDeleted = true;
-                                        log(`已删除 LANraragi 旧版本 (arcid: ${task.lrrOldArcid})`);
-                                    } else {
-                                        log(`⚠ 删除 LANraragi 旧版本失败 (arcid: ${task.lrrOldArcid}, HTTP ${dr.status})`);
+                                    let failedCnt = 0;
+                                    for (const oldA of targets) {
+                                        try {
+                                            const dr = await fetch(`${lrrBase}/api/archives/${encodeURIComponent(oldA)}`, {
+                                                method: 'DELETE', headers: lrrHeaders, signal: AbortSignal.timeout(15000)
+                                            });
+                                            if (dr.ok) log(`已删除 LANraragi 旧版本 (arcid: ${oldA})`);
+                                            else { failedCnt++; log(`⚠ 删除 LANraragi 旧版本失败 (arcid: ${oldA}, HTTP ${dr.status})`); }
+                                        } catch (e) {
+                                            failedCnt++;
+                                            log(`⚠ 删除 LANraragi 旧版本异常 (arcid: ${oldA}): ${e.message}`);
+                                        }
                                     }
-                                } catch (e) {
-                                    log(`⚠ 删除 LANraragi 旧版本异常: ${e.message}`);
+                                    task.lrrOldDeleted = failedCnt === 0;
                                 }
                                 delete task.lrrOldArcid;
+                                delete task.lrrOldArcids;
                             }
                             if (cfg.get('lrrDeleteZipAfterUpload')) {
                                 if (await removeFileWithRetry(zipPath)) {

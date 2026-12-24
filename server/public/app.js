@@ -577,8 +577,22 @@
                 <div class="ads-actions">
                     ${fetchBtn}
                     <button class="btn small ghost" data-block="${esc(it.sha1)}" title="屏蔽后，今后不再自动删除这张图">🚫 屏蔽此图</button>
+                    <button class="btn small ghost" data-redl-sha1="${esc(it.sha1)}" title="该图是误判：屏蔽此图，并把本题库中它命中的全部本子重新下载、重新上传 LANraragi（上传成功后删除远端同 gid 的旧版本）">误判广告 重新下载</button>
                 </div>
             </div>`;
+    }
+
+    /** 页码按钮序列：≤7 页全显；否则 1 … [cur-1, cur, cur+1] … N */
+    function pageNumbers(cur, total) {
+        if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+        const out = [1];
+        const start = Math.max(2, cur - 1);
+        const end = Math.min(total - 1, cur + 1);
+        if (start > 2) out.push('…');
+        for (let i = start; i <= end; i++) out.push(i);
+        if (end < total - 1) out.push('…');
+        out.push(total);
+        return out;
     }
 
     function renderAdsLibPager() {
@@ -598,10 +612,14 @@
             el.innerHTML = total ? `<span class="muted small">共 ${total} 条</span>` : '';
             return;
         }
+        const nums = pageNumbers(page, totalPages).map(x => (x === '…'
+            ? '<span class="muted small">…</span>'
+            : `<button class="btn small${x === page ? ' primary' : ''}" data-page="${x}"${x === page ? ' disabled' : ''}>${x}</button>`)).join('');
         el.innerHTML = `
             <button class="btn small" data-page="prev" ${page <= 1 ? 'disabled' : ''}>‹ 上一页</button>
-            <span class="muted small">第 ${page} / ${totalPages} 页 · 共 ${total} 条</span>
+            <span class="pager-nums">${nums}</span>
             <button class="btn small" data-page="next" ${page >= totalPages ? 'disabled' : ''}>下一页 ›</button>
+            <span class="muted small">第 ${page} / ${totalPages} 页 · 共 ${total} 条</span>
         `;
     }
 
@@ -1166,7 +1184,30 @@
                 }
                 return;
             }
-            // ② 屏蔽误判
+            // ② 误判广告 → 屏蔽该图 + 重新下载其命中的全部本子（新上传成功后删 LRR 旧版）
+            const redlBtn = e.target.closest('button[data-redl-sha1]');
+            if (redlBtn) {
+                const sha1 = redlBtn.dataset.redlSha1;
+                const ok = await showConfirm({
+                    title: '误判广告：重新下载', icon: '♻️', okText: '重新下载',
+                    message: '将<b>屏蔽这张图</b>（今后不再自动删除），并把本题库中它命中的<b>全部本子重新下载</b>、重新上传 LANraragi（上传成功后会自动删除远端同 gid 的旧版本）。<br><span class="muted small">耗时取决于本子数量与页数，可在「下载队列」查看进度</span>'
+                });
+                if (!ok) return;
+                const oldTxt = redlBtn.textContent;
+                redlBtn.disabled = true;
+                redlBtn.textContent = '处理中…';
+                try {
+                    const r = await api('/api/ads/library/redownload', { method: 'POST', body: { sha1 } });
+                    toast(`已屏蔽该图并重新入队 ${r.queued || 0} 本（${(r.gids || []).join(', ')}）`, 'ok');
+                    loadAdsLibrary();
+                } catch (err) {
+                    toast('操作失败：' + esc(err.message), 'err');
+                    redlBtn.disabled = false;
+                    redlBtn.textContent = oldTxt;
+                }
+                return;
+            }
+            // ③ 屏蔽误判
             const btn = e.target.closest('button[data-block]');
             if (!btn) return;
             const sha1 = btn.dataset.block;

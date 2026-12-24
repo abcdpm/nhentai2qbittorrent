@@ -580,6 +580,65 @@ function createHandler(ctx) {
                 sendJson(res, 200, { ok: true, library: lib.summary(), whitelistGids: lib.data.whitelistGids });
                 return;
             }
+            // ---- 广告图库：误判广告 → 屏蔽该指纹 + 重新下载它命中的全部本子（新上传后删 LRR 旧版）----
+            if (pathname === '/api/ads/library/redownload' && method === 'POST') {
+                const body = await readBody(req).catch(() => ({}));
+                const sha1 = String(body.sha1 || '').trim();
+                if (!sha1) { sendJson(res, 400, { ok: false, error: '缺少 sha1' }); return; }
+                const lib = new adfilter.AdLibrary(path.dirname(config.file));
+                const rec = (lib.data.sha1 || {})[sha1];
+                if (!rec) { sendJson(res, 404, { ok: false, error: '图库中无此指纹' }); return; }
+                const gids = [...new Set((rec.pages || []).map(p => String(p).split(':')[0]).filter(Boolean))];
+                if (!gids.length) { sendJson(res, 400, { ok: false, error: '该图没有关联的本子 gid' }); return; }
+
+                // ① 屏蔽该图（今后不再自动删除）
+                lib.blockSha1(sha1);
+                lib.save();
+
+                // ② 远端旧版收集：任务记忆里的 lrrUploaded.arcid + LANraragi 里按 source 标签搜到的同 gid 本子
+                const lrrUrl = String(config.get('lrrUrl') || '').trim().replace(/\/+$/, '');
+                const lrrHeaders = {};
+                const lrrKey = String(config.get('lrrApiKey') || '').trim();
+                if (lrrKey) lrrHeaders['Authorization'] = 'Bearer ' + Buffer.from(lrrKey, 'utf8').toString('base64');
+                let lrrArchives = null;   // 懒加载一次：GET /api/archives 全列表
+                const lrrArcsByGid = async (gid) => {
+                    if (!lrrUrl) return [];
+                    if (lrrArchives === null) {
+                        try {
+                            const r = await fetch(lrrUrl + '/api/archives', { headers: lrrHeaders, signal: AbortSignal.timeout(15000) });
+                            const arr = r.ok ? await r.json().catch(() => []) : [];
+                            lrrArchives = Array.isArray(arr) ? arr : [];
+                        } catch (e) { lrrArchives = []; }
+                    }
+                    const needle = ('source:nhentai.net/g/' + gid).toLowerCase();
+                    return lrrArchives
+                        .filter(a => a && String(a.tags || '').toLowerCase().includes(needle))
+                        .map(a => a.arcid).filter(Boolean);
+                };
+
+                const details = [];
+                let queued = 0;
+                for (const gid of gids) {
+                    const olds = new Set();
+                    const existing = store.findByGid(gid)[0];
+                    const title = existing ? existing.title : gid;
+                    if (existing) {
+                        if (existing.lrrUploaded && existing.lrrUploaded.arcid) olds.add(String(existing.lrrUploaded.arcid));
+                        store.remove(existing.id);
+                    }
+                    const r = queue.enqueue([{ gid, title }]);
+                    if (r.added && r.added[0]) {
+                        for (const a of await lrrArcsByGid(gid)) olds.add(String(a));
+                        if (olds.size) r.added[0].lrrOldArcids = [...olds];
+                        queued++;
+                    }
+                    details.push({ gid, queued: r.added.length, skipped: r.skipped, oldArcids: [...olds] });
+                }
+                store.persist();
+                logger.info(`[ads] 误判广告重新下载：sha1=${sha1.slice(0, 10)}… 已屏蔽 + 重新入队 ${queued} 本（${gids.join(', ')}）`);
+                sendJson(res, 200, { ok: true, sha1, blocked: true, gids, queued, details });
+                return;
+            }
             // ---- 广告图库预览图：新增不含 "ads" 的短路径（避免被 uBlock 等广告拦截器按 URL 关键词拦截）----
             {
                 const m = pathname.match(/^\/api\/al\/preview\/([a-f0-9]{8,64})$/i);
@@ -1192,7 +1251,8 @@ function createHandler(ctx) {
                 '/api/ads/rollback',
                 '/api/ads/rescan',
                 '/api/ads/fetch-previews',
-                '/api/ads/library/whitelist'
+                '/api/ads/library/whitelist',
+                '/api/ads/library/redownload'
             ];
             if (POST_ONLY_PATHS.includes(pathname) && method !== 'POST') {
                 sendJson(res, 405, { ok: false, error: `该接口仅支持 POST（收到 ${method}）` });

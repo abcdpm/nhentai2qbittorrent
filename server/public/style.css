@@ -161,6 +161,7 @@ code {
     display: flex; align-items: center; justify-content: center; gap: 14px;
     margin-top: 18px; flex-wrap: wrap;
 }
+.pager-nums { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .task-list { display: flex; flex-direction: column; gap: 12px; }
 .task {
