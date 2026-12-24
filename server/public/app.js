@@ -512,7 +512,7 @@
     }
 
     /* ---------- 广告图库：分页 + 缩略图懒加载 ---------- */
-    const adsLibState = { page: 1, pageSize: 24, items: [], canFetch: false, hintLock: false, missing: 0 };
+    const adsLibState = { page: 1, pageSize: 12, gidGroups: [], canFetch: false, hintLock: false, missing: 0 };
     let adsThumbObserver = null;
 
     /** 翻页/重渲染前释放旧 blob URL，避免图片内存越攒越多 */
@@ -537,7 +537,7 @@
             img.classList.add('ads-thumb-missing');
             // 不显示"无预览图"文字（破坏美观）：留空 alt，改用图标占位 + 悬停说明
             img.alt = '';
-            img.title = '本地无该广告图备份（可点下方「🔄 补全此图」重新抓取）';
+            img.title = '本地无该广告图备份（超过保留期或历史本子）';
             const hint = $('#ads-lib-hint');
             if (hint && adsLibState.canFetch && !adsLibState.hintLock) {
                 hint.textContent = `⚠ 本页 ${adsLibState.missing} 张广告图在本地已无备份（历史本子或超过 14 天保留期）—— 点「🔄 补全预览图」可从 nhentai 重新抓取`;
@@ -558,28 +558,44 @@
         thumbs.forEach(img => adsThumbObserver.observe(img));
     }
 
-    function renderAdsLibCard(it) {
-        const gids = (it.gids || []).slice(0, 8);
-        const pages = (it.pages || []).slice(-8).map(x => String(x).split(':')[1]);
-        // 无 gid 的卡片渲染一个隐藏占位：保证所有卡片的按钮区等高、底边对齐
-        const fetchBtn = gids.length
-            ? `<button class="btn small ghost" data-fetch-gid="${esc(gids[0])}" title="从 nhentai 重新抓取该本子的广告页作为预览图">🔄 补全此图</button>`
-            : `<span class="btn small ghost is-ph" aria-hidden="true">🔄 补全此图</span>`;
+    /** gid 卡片：一个本子 + 它关联的全部指纹缩略图（横向滑动槽，不换行、固定行高） */
+    function renderGidCard(grp) {
+        const sha1s = (grp.sha1s || []);
+        const thumbs = sha1s.map(sha1 => `
+            <div class="gid-thumb">
+                <img class="ads-thumb" data-sha1="${esc(sha1)}" alt="" loading="lazy">
+                <label class="ads-pick" title="勾选要屏蔽的误判指纹">
+                    <input type="checkbox" data-sha1="${esc(sha1)}">
+                </label>
+            </div>`).join('');
         return `
-            <div class="ads-item ${it.pending ? 'is-pending' : ''}">
-                <img class="ads-thumb" data-sha1="${esc(it.sha1)}" alt="" loading="lazy">
-                <div class="ads-meta">
-                    <span><code>${esc(String(it.sha1).slice(0, 10))}…</code></span>
-                    <span class="${it.pending ? 'tag-pending' : 'tag-ad'}">${it.pending ? '疑似' : '已确认 ' + it.hits}</span>
+            <div class="ads-item gid-card" data-gid="${esc(grp.gid)}">
+                <div class="gid-head">
+                    <a class="gid-link" href="https://nhentai.net/g/${esc(grp.gid)}/" target="_blank" rel="noopener">本子 <b>${esc(grp.gid)}</b> ↗</a>
+                    <span class="muted small">${esc(fmtLocalTime(grp.lastSeen))}</span>
                 </div>
-                <div class="muted small ads-line">本子：${gids.map(g => `<a class="gid-link" href="https://nhentai.net/g/${esc(g)}/" target="_blank" rel="noopener">${esc(g)}</a>`).join(' ') || '—'}</div>
-                <div class="muted small ads-line">页码：${pages.join(', ') || '—'}</div>
-                <div class="ads-actions">
-                    ${fetchBtn}
-                    <button class="btn small ghost" data-block="${esc(it.sha1)}" title="屏蔽后，今后不再自动删除这张图">🚫 屏蔽此图</button>
-                    <button class="btn small ghost" data-redl-sha1="${esc(it.sha1)}" title="该图是误判：屏蔽此图，并把本题库中它命中的全部本子重新下载、重新上传 LANraragi（上传成功后删除远端同 gid 的旧版本）">误判广告 重新下载</button>
+                <div class="gid-thumbs-wrap">
+                    <button class="gid-scroll left" type="button" aria-label="向左滚动" hidden>‹</button>
+                    <div class="gid-thumbs">${thumbs}</div>
+                    <button class="gid-scroll right" type="button" aria-label="向右滚动" hidden>›</button>
+                </div>
+                <div class="ads-actions gid-actions">
+                    <button class="btn small ghost" type="button" data-redl-gid="${esc(grp.gid)}">误判广告 重新下载</button>
                 </div>
             </div>`;
+    }
+
+    /** 滑动槽箭头：内容横向溢出时才显示（滚到两端各自隐藏） */
+    function syncGidScrollArrows() {
+        $$('#ads-lib-grid .gid-thumbs-wrap').forEach(wrap => {
+            const box = wrap.querySelector('.gid-thumbs');
+            if (!box) return;
+            const overflow = box.scrollWidth > box.clientWidth + 1;
+            const left = wrap.querySelector('.gid-scroll.left');
+            const right = wrap.querySelector('.gid-scroll.right');
+            if (left) left.hidden = !overflow || box.scrollLeft <= 0;
+            if (right) right.hidden = !overflow || box.scrollLeft + box.clientWidth >= box.scrollWidth - 1;
+        });
     }
 
     /** 页码按钮序列：≤7 页全显；否则 1 … [cur-1, cur, cur+1] … N */
@@ -606,10 +622,10 @@
             if (grid && grid.parentNode) grid.parentNode.insertBefore(el, grid.nextSibling);
             else return;
         }
-        const totalPages = Math.max(1, Math.ceil(adsLibState.items.length / adsLibState.pageSize));
-        const page = adsLibState.page, total = adsLibState.items.length;
+        const totalPages = Math.max(1, Math.ceil(adsLibState.gidGroups.length / adsLibState.pageSize));
+        const page = adsLibState.page, total = adsLibState.gidGroups.length;
         if (totalPages <= 1) {
-            el.innerHTML = total ? `<span class="muted small">共 ${total} 条</span>` : '';
+            el.innerHTML = total ? `<span class="muted small">共 ${total} 本</span>` : '';
             return;
         }
         const nums = pageNumbers(page, totalPages).map(x => (x === '…'
@@ -619,7 +635,7 @@
             <button class="btn small" data-page="prev" ${page <= 1 ? 'disabled' : ''}>‹ 上一页</button>
             <span class="pager-nums">${nums}</span>
             <button class="btn small" data-page="next" ${page >= totalPages ? 'disabled' : ''}>下一页 ›</button>
-            <span class="muted small">第 ${page} / ${totalPages} 页 · 共 ${total} 条</span>
+            <span class="muted small">第 ${page} / ${totalPages} 页 · 共 ${total} 本</span>
         `;
     }
 
@@ -630,12 +646,13 @@
         releaseAdsThumbs();
         stopAdsThumbObserver();
         adsLibState.missing = 0;
-        const totalPages = Math.max(1, Math.ceil(adsLibState.items.length / adsLibState.pageSize));
+        const totalPages = Math.max(1, Math.ceil(adsLibState.gidGroups.length / adsLibState.pageSize));
         adsLibState.page = Math.min(Math.max(1, adsLibState.page), totalPages);
-        const slice = adsLibState.items.slice((adsLibState.page - 1) * adsLibState.pageSize, adsLibState.page * adsLibState.pageSize);
-        grid.innerHTML = slice.map(renderAdsLibCard).join('');
+        const slice = adsLibState.gidGroups.slice((adsLibState.page - 1) * adsLibState.pageSize, adsLibState.page * adsLibState.pageSize);
+        grid.innerHTML = slice.map(renderGidCard).join('');
         renderAdsLibPager();
         observeAdsThumbs();
+        syncGidScrollArrows();
     }
 
     async function loadAdsLibrary(opts = {}) {
@@ -643,7 +660,7 @@
             const d = await api('/api/ads/library');
             const lib = d.library || {};
             const items = d.items || [];
-            adsLibState.items = items;           // 分页/懒加载共用这份数据
+            adsLibState.gidGroups = Array.isArray(d.gidGroups) ? d.gidGroups : [];   // 分页/懒加载共用这份数据（gid 聚合视图）
             adsLibState.hintLock = !!opts.hint;  // 外部指定的结果提示优先于缺图提示
             $('#ads-lib-summary').textContent =
                 `已确认 ${lib.fingerprintCount || 0} 条 · 疑似 ${lib.pendingCount || 0} 条`
@@ -684,12 +701,12 @@
                 if (hint) hint.textContent = `⚠ 服务端 ${caps.version || '旧版本'} 缺少 ads/fetch-previews 接口，预览回填不可用，请更新并重启容器`;
             }
 
-            if (!items.length) {
+            if (!adsLibState.gidGroups.length) {
                 releaseAdsThumbs();
                 stopAdsThumbObserver();
                 renderAdsLibPager();
                 grid.innerHTML = `<div class="muted small" style="line-height:1.9;">
-                    还没有收集到广告图。<br>
+                    还没有收集到广告图（或全部超过保留期，本地图片已自动清理）。<br>
                     · <b>auto</b> 模式：被移除的广告页会自动收录到这里（图片备份在 <code>_ads/</code> 与 <code>data/ads/archive/</code>）<br>
                     · <b>detect</b> 模式：只收录「疑似」页并复制一份预览图，不删除原文件<br>
                     · 也可以到「🧹 广告清理」页上传本地 zip 手动处理
@@ -1041,7 +1058,7 @@
             adsLibSection.addEventListener('click', (e) => {
                 const btn = e.target.closest('#ads-lib-pager button[data-page]');
                 if (!btn || btn.disabled) return;
-                const totalPages = Math.max(1, Math.ceil(adsLibState.items.length / adsLibState.pageSize));
+                const totalPages = Math.max(1, Math.ceil(adsLibState.gidGroups.length / adsLibState.pageSize));
                 let p = adsLibState.page;
                 if (btn.dataset.page === 'prev') p--;
                 else if (btn.dataset.page === 'next') p++;
@@ -1157,71 +1174,60 @@
             }
         });
 
-        // 广告图库：单条补全预览图（历史记录本地已无备份时最实用）/ 屏蔽误判
+        // 广告图库（gid 聚合卡片）：滑动槽箭头 + 勾选后出现「误判广告 重新下载」
         $('#ads-lib-grid').addEventListener('click', async (e) => {
-            // ① 单条补全：按该图的 gid 从 nhentai 重抓对应广告页
-            const fetchBtn = e.target.closest('button[data-fetch-gid]');
-            if (fetchBtn) {
-                const gid = fetchBtn.dataset.fetchGid;
-                const hint = $('#ads-lib-hint');
-                const oldText = fetchBtn.textContent;
-                fetchBtn.disabled = true;
-                fetchBtn.textContent = '补全中…';
-                if (hint) hint.textContent = `正在从 nhentai 抓取 gid ${gid} 的广告页…`;
-                try {
-                    const r = await api('/api/ads/fetch-previews', { method: 'POST', body: { gid } });
-                    const n = r.fetched || 0;
-                    const msg = n
-                        ? `✓ gid ${gid}：新增 ${n} 张预览（第 ${(r.pages || []).join(', ')} 页）`
-                        : `⚠ gid ${gid}：没有抓到图${Array.isArray(r.reasons) && r.reasons.length ? `（${r.reasons[0]}）` : ''}`;
-                    toast(`gid ${gid}：新增 ${n} 张预览`, n ? 'ok' : 'err');
-                    loadAdsLibrary({ hint: msg });
-                } catch (err) {
-                    if (hint) hint.textContent = `⚠ gid ${gid} 补全失败：${err.message}`;
-                    toast('补全失败：' + esc(err.message), 'err');
-                    fetchBtn.disabled = false;
-                    fetchBtn.textContent = oldText;
+            // ① 滑动槽左右箭头：单击滚动约 3 张
+            const arrow = e.target.closest('.gid-scroll');
+            if (arrow) {
+                const wrap = arrow.closest('.gid-thumbs-wrap');
+                const box = wrap && wrap.querySelector('.gid-thumbs');
+                if (box) {
+                    const dx = (88 + 6) * 3 * (arrow.classList.contains('left') ? -1 : 1);
+                    box.scrollBy({ left: dx, behavior: 'smooth' });
+                    setTimeout(syncGidScrollArrows, 350);
                 }
                 return;
             }
-            // ② 误判广告 → 屏蔽该图 + 重新下载其命中的全部本子（新上传成功后删 LRR 旧版）
-            const redlBtn = e.target.closest('button[data-redl-sha1]');
-            if (redlBtn) {
-                const sha1 = redlBtn.dataset.redlSha1;
-                const ok = await showConfirm({
-                    title: '误判广告：重新下载', icon: '♻️', okText: '重新下载',
-                    message: '将<b>屏蔽这张图</b>（今后不再自动删除），并把本题库中它命中的<b>全部本子重新下载</b>、重新上传 LANraragi（上传成功后会自动删除远端同 gid 的旧版本）。<br><span class="muted small">耗时取决于本子数量与页数，可在「下载队列」查看进度</span>'
-                });
-                if (!ok) return;
-                const oldTxt = redlBtn.textContent;
-                redlBtn.disabled = true;
-                redlBtn.textContent = '处理中…';
-                try {
-                    const r = await api('/api/ads/library/redownload', { method: 'POST', body: { sha1 } });
-                    toast(`已屏蔽该图并重新入队 ${r.queued || 0} 本（${(r.gids || []).join(', ')}）`, 'ok');
-                    loadAdsLibrary();
-                } catch (err) {
-                    toast('操作失败：' + esc(err.message), 'err');
-                    redlBtn.disabled = false;
-                    redlBtn.textContent = oldTxt;
-                }
-                return;
-            }
-            // ③ 屏蔽误判
-            const btn = e.target.closest('button[data-block]');
-            if (!btn) return;
-            const sha1 = btn.dataset.block;
+            // ② 误判广告 → 屏蔽勾选的指纹 + 重新下载该本子（新上传成功后删 LRR 旧版）
+            const redlBtn = e.target.closest('button[data-redl-gid]');
+            if (!redlBtn) return;
+            const card = redlBtn.closest('.gid-card');
+            const gid = redlBtn.dataset.redlGid;
+            const picked = card ? Array.from(card.querySelectorAll('.ads-pick input:checked')).map(x => x.dataset.sha1) : [];
+            if (!picked.length) { toast('请先勾选要屏蔽的误判指纹', 'err'); return; }
             const ok = await showConfirm({
-                title: '屏蔽这张广告图', icon: '🚫', okText: '屏蔽',
-                message: '今后不会再自动删除这张图（用于纠正误判）。<br><span class="muted small">已被删错的本子，可在任务卡片点「↩ 回滚广告」恢复</span>'
+                title: '误判广告：重新下载', icon: '♻️', okText: '重新下载',
+                message: `将<b>屏蔽本子 ${esc(gid)} 中勾选的 ${picked.length} 张指纹</b>（今后不再自动删除），并<b>重新下载本子 ${esc(gid)}</b>、重新上传 LANraragi（上传成功后自动删除远端同 gid 的旧版本）。<br><span class="muted small">未勾选的指纹保持不变；耗时取决于页数，可在「下载队列」查看进度</span>`
             });
             if (!ok) return;
+            const oldTxt = redlBtn.textContent;
+            redlBtn.disabled = true;
+            redlBtn.textContent = '处理中…';
             try {
-                await api('/api/ads/library/whitelist', { method: 'POST', body: { sha1 } });
-                toast('已屏蔽该图', 'ok');
+                const r = await api('/api/ads/library/redownload', { method: 'POST', body: { gid, sha1s: picked } });
+                toast(`已屏蔽 ${r.blocked ? r.blocked.length : picked.length} 张指纹，重新入队本子 ${gid}`, 'ok');
                 loadAdsLibrary();
-            } catch (err) { toast('屏蔽失败：' + esc(err.message), 'err'); }
+            } catch (err) {
+                toast('操作失败：' + esc(err.message), 'err');
+                redlBtn.disabled = false;
+                redlBtn.textContent = oldTxt;
+            }
         });
+
+        // 广告图库：勾选指纹 → 该卡片显示「误判广告 重新下载」（全取消 → 隐藏）；滑动槽滚动 → 刷新箭头
+        {
+            const adsLibGridEl = $('#ads-lib-grid');
+            if (adsLibGridEl) {
+                adsLibGridEl.addEventListener('change', (e) => {
+                    const cb = e.target.closest('.ads-pick input[type=checkbox]');
+                    if (!cb) return;
+                    const card = cb.closest('.gid-card');
+                    if (card) card.classList.toggle('has-pick', !!card.querySelector('.ads-pick input:checked'));
+                });
+                // scroll 事件不冒泡：用捕获阶段监听滑动槽滚动
+                adsLibGridEl.addEventListener('scroll', () => syncGidScrollArrows(), true);
+            }
+        }
 
         $('#btn-pause').addEventListener('click', async () => {
             try {

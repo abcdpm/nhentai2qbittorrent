@@ -567,7 +567,44 @@ function createHandler(ctx) {
                     if (tb !== ta) return tb - ta;
                     return b.hits - a.hits;
                 });
-                sendJson(res, 200, { ok: true, library: lib.summary(), items, phashItems });
+                // ---- gid 聚合视图（按本子）：卡片 = 一个 gid + 其关联的全部指纹 ----
+                // 超过保留天数（adFilterAdBackupDays，默认 14）的 gid 不再返回，并删除其本地广告图片
+                // （data/ads/archive/<gid>/）；不删 AdLibrary 里的指纹记录（保留统计与 blocklist）。
+                const dataDir = path.dirname(config.file);
+                const cutoffDays = Number(config.get('adFilterAdBackupDays')) || 14;
+                const cutoffMs = cutoffDays * 86400 * 1000;
+                const nowMs = Date.now();
+                const gidMap = new Map();
+                for (const it of items) {
+                    const ts = it.lastSeen ? Date.parse(it.lastSeen) : 0;
+                    for (const g of (it.gids || [])) {
+                        if (!g) continue;
+                        let grp = gidMap.get(g);
+                        if (!grp) { grp = { gid: g, lastSeenMs: ts, sha1s: [] }; gidMap.set(g, grp); }
+                        if (ts > grp.lastSeenMs) grp.lastSeenMs = ts;
+                        if (!grp.sha1s.includes(it.sha1)) grp.sha1s.push(it.sha1);
+                    }
+                }
+                const gidGroups = [];
+                for (const grp of gidMap.values()) {
+                    const expired = grp.lastSeenMs > 0 && (nowMs - grp.lastSeenMs) > cutoffMs;
+                    if (expired) {
+                        try { fs.rmSync(adfilter.archiveDir(dataDir, grp.gid), { recursive: true, force: true }); } catch (e) { /* ignore */ }
+                        continue;
+                    }
+                    gidGroups.push({
+                        gid: grp.gid,
+                        lastSeen: grp.lastSeenMs ? new Date(grp.lastSeenMs).toISOString() : null,
+                        sha1s: grp.sha1s
+                    });
+                }
+                gidGroups.sort((a, b) => {
+                    const ta = a.lastSeen ? Date.parse(a.lastSeen) : 0;
+                    const tb = b.lastSeen ? Date.parse(b.lastSeen) : 0;
+                    if (tb !== ta) return tb - ta;
+                    return b.sha1s.length - a.sha1s.length;
+                });
+                sendJson(res, 200, { ok: true, library: lib.summary(), items, phashItems, gidGroups });
                 return;
             }
             if (pathname === '/api/ads/library/whitelist' && method === 'POST') {
@@ -580,19 +617,35 @@ function createHandler(ctx) {
                 sendJson(res, 200, { ok: true, library: lib.summary(), whitelistGids: lib.data.whitelistGids });
                 return;
             }
-            // ---- 广告图库：误判广告 → 屏蔽该指纹 + 重新下载它命中的全部本子（新上传后删 LRR 旧版）----
+            // ---- 广告图库：误判广告 → 屏蔽勾选的指纹 + 重新下载该本子（新上传后删 LRR 旧版）----
+            // 新参数：{ gid, sha1s: [...] }（勾选视图，只屏蔽勾选的指纹）
+            // 兼容旧参数：{ sha1 }（= 屏蔽该指纹 + 重下它命中的第一个 gid）
             if (pathname === '/api/ads/library/redownload' && method === 'POST') {
                 const body = await readBody(req).catch(() => ({}));
-                const sha1 = String(body.sha1 || '').trim();
-                if (!sha1) { sendJson(res, 400, { ok: false, error: '缺少 sha1' }); return; }
                 const lib = new adfilter.AdLibrary(path.dirname(config.file));
-                const rec = (lib.data.sha1 || {})[sha1];
-                if (!rec) { sendJson(res, 404, { ok: false, error: '图库中无此指纹' }); return; }
-                const gids = [...new Set((rec.pages || []).map(p => String(p).split(':')[0]).filter(Boolean))];
-                if (!gids.length) { sendJson(res, 400, { ok: false, error: '该图没有关联的本子 gid' }); return; }
+                let gid = String(body.gid || '').trim();
+                let sha1s = Array.isArray(body.sha1s)
+                    ? body.sha1s.map(x => String(x).trim()).filter(Boolean)
+                    : [];
+                if (!gid && body.sha1) {
+                    const s = String(body.sha1).trim();
+                    const rec0 = (lib.data.sha1 || {})[s];
+                    if (!rec0) { sendJson(res, 404, { ok: false, error: '图库中无此指纹' }); return; }
+                    sha1s = [s];
+                    gid = String((rec0.pages || [])[0] || '').split(':')[0] || '';
+                    if (!gid) { sendJson(res, 400, { ok: false, error: '该图没有关联的本子 gid' }); return; }
+                }
+                if (!gid) { sendJson(res, 400, { ok: false, error: '缺少 gid' }); return; }
+                if (!sha1s.length) { sendJson(res, 400, { ok: false, error: '缺少 sha1s（要屏蔽的指纹）' }); return; }
 
-                // ① 屏蔽该图（今后不再自动删除）
-                lib.blockSha1(sha1);
+                // ① 屏蔽勾选的指纹（今后不再自动删除）；未勾选的保持原样
+                const blocked = [];
+                for (const s of sha1s) {
+                    if (!(lib.data.sha1 || {})[s]) continue;
+                    lib.blockSha1(s);
+                    blocked.push(s);
+                }
+                if (!blocked.length) { sendJson(res, 400, { ok: false, error: '勾选的指纹都不在图库中' }); return; }
                 lib.save();
 
                 // ② 远端旧版收集：任务记忆里的 lrrUploaded.arcid + LANraragi 里按 source 标签搜到的同 gid 本子
@@ -616,27 +669,25 @@ function createHandler(ctx) {
                         .map(a => a.arcid).filter(Boolean);
                 };
 
-                const details = [];
-                let queued = 0;
-                for (const gid of gids) {
-                    const olds = new Set();
-                    const existing = store.findByGid(gid)[0];
-                    const title = existing ? existing.title : gid;
-                    if (existing) {
-                        if (existing.lrrUploaded && existing.lrrUploaded.arcid) olds.add(String(existing.lrrUploaded.arcid));
-                        store.remove(existing.id);
-                    }
-                    const r = queue.enqueue([{ gid, title }]);
-                    if (r.added && r.added[0]) {
-                        for (const a of await lrrArcsByGid(gid)) olds.add(String(a));
-                        if (olds.size) r.added[0].lrrOldArcids = [...olds];
-                        queued++;
-                    }
-                    details.push({ gid, queued: r.added.length, skipped: r.skipped, oldArcids: [...olds] });
+                // ② 重下该 gid：删旧记录 → 重新入队；远端旧版 arcid 收集（任务记忆 + LRR 按 source 搜）
+                const olds = new Set();
+                const existing = store.findByGid(gid)[0];
+                const title = existing ? existing.title : gid;
+                if (existing) {
+                    if (existing.lrrUploaded && existing.lrrUploaded.arcid) olds.add(String(existing.lrrUploaded.arcid));
+                    store.remove(existing.id);
                 }
+                const r = queue.enqueue([{ gid, title }]);
+                let queued = 0;
+                let targetTask = (r.added && r.added[0]) || null;
+                if (targetTask) queued = 1;
+                // skipped（该 gid 已在队列）：把 olds 补到现有排队任务上，避免漏删 LRR 旧版
+                if (!targetTask) targetTask = store.findByGid(gid)[0] || null;
+                for (const a of await lrrArcsByGid(gid)) olds.add(String(a));
+                if (targetTask && olds.size) targetTask.lrrOldArcids = [...olds];
                 store.persist();
-                logger.info(`[ads] 误判广告重新下载：sha1=${sha1.slice(0, 10)}… 已屏蔽 + 重新入队 ${queued} 本（${gids.join(', ')}）`);
-                sendJson(res, 200, { ok: true, sha1, blocked: true, gids, queued, details });
+                logger.info(`[ads] 误判广告重新下载：gid=${gid} 屏蔽 ${blocked.length} 张指纹 → ${queued ? '重新入队' : '已在队列（补 lrrOldArcids）'}`);
+                sendJson(res, 200, { ok: true, gid, blocked, queued, skipped: queued ? 0 : 1, oldArcids: [...olds] });
                 return;
             }
             // ---- 广告图库预览图：新增不含 "ads" 的短路径（避免被 uBlock 等广告拦截器按 URL 关键词拦截）----

@@ -387,3 +387,50 @@ input[type="file"]::file-selector-button:hover {
 .ads-actions { margin-top: auto; display: grid; gap: 6px; }
 .ads-actions .btn { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ads-actions .btn.is-ph { visibility: hidden; }
+
+/* ---------- 广告图库：gid 聚合卡片（横向滑动槽，不换行、固定行高） ---------- */
+#ads-lib-grid { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+.gid-card { min-width: 0; }
+.gid-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.gid-head .gid-link { color: var(--accent-2); text-decoration: none; font-size: 13px; }
+.gid-head .gid-link:hover { text-decoration: underline; }
+.gid-head .muted { white-space: nowrap; }
+.gid-thumbs-wrap { position: relative; }
+/* 滑动槽：单行不换行；固定高 123px（117 图 + 6 细滚动条）→ 卡片行高恒定 */
+.gid-thumbs {
+    display: flex; flex-wrap: nowrap; gap: 6px;
+    height: 123px;
+    overflow-x: auto; overflow-y: hidden;
+    scroll-snap-type: x proximity; scroll-behavior: smooth;
+}
+.gid-thumbs::-webkit-scrollbar { height: 6px; }
+.gid-thumbs::-webkit-scrollbar-track { background: transparent; }
+.gid-thumbs::-webkit-scrollbar-thumb { background: #333a49; border-radius: 3px; }
+.gid-thumbs::-webkit-scrollbar-thumb:hover { background: #3d4454; }
+.gid-thumb { position: relative; flex: 0 0 auto; scroll-snap-align: start; }
+.gid-thumb .ads-thumb { width: 88px; height: 117px; aspect-ratio: auto; display: block; object-fit: cover; border-radius: 6px; }
+.gid-thumb .ads-thumb.ads-thumb-missing { min-height: 0; }
+.gid-scroll {
+    position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
+    width: 26px; height: 40px; border-radius: 8px; border: 1px solid var(--border);
+    background: rgba(27, 30, 39, .88); color: var(--text); cursor: pointer;
+    font-size: 16px; line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center;
+}
+.gid-scroll.left { left: -2px; }
+.gid-scroll.right { right: -2px; }
+.gid-scroll[hidden] { display: none; }
+.gid-scroll:hover { background: var(--panel-2); }
+/* 指纹勾选框：右上角 22px，默认不可见；卡片 hover / 已勾选时常显 */
+.ads-pick {
+    position: absolute; top: 4px; right: 4px; cursor: pointer;
+    opacity: 0; transition: opacity .15s ease;
+    display: inline-flex; align-items: center; justify-content: center;
+}
+.ads-pick input { width: 22px; height: 22px; margin: 0; cursor: pointer; accent-color: var(--accent); }
+.gid-card:hover .ads-pick,
+.gid-card.has-pick .ads-pick { opacity: 1; }
+/* 卡片底部按钮区：未勾选时隐藏占位（等高不抖动），勾选后显示 */
+.gid-actions { margin-top: auto; display: grid; }
+.gid-actions .btn { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; visibility: hidden; }
+.gid-card.has-pick .gid-actions .btn { visibility: visible; }

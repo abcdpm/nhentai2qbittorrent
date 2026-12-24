@@ -2452,8 +2452,8 @@ test('API：广告图库「误判广告 重新下载」= 屏蔽指纹 + 重下�
         });
         const d = await res.json();
         assert.strictEqual(res.status, 200, JSON.stringify(d));
-        assert.strictEqual(d.blocked, true, '应屏蔽该指纹');
-        assert.deepStrictEqual(d.gids, ['123001'], '应从 pages 提取 gid');
+        assert.deepStrictEqual(d.blocked, [sha1], '应屏蔽该指纹（新响应 blocked 为数组）');
+        assert.strictEqual(d.gid, '123001', '应从 pages 提取 gid（旧参数 {sha1} 兼容路径）');
         assert.strictEqual(d.queued, 1, '应重新入队 1 本');
         const lib2 = new adfilter.AdLibrary(dataDir);
         assert.ok(lib2.hasBlockSha1(sha1), '指纹应写入 blocklist（今后不再自动删）');
@@ -2463,6 +2463,156 @@ test('API：广告图库「误判广告 重新下载」= 屏蔽指纹 + 重下�
         const olds = fresh.lrrOldArcids || [];
         assert.ok(olds.includes('1'.repeat(40)), '旧 arcid 应含任务记忆 lrrUploaded.arcid');
         assert.ok(olds.includes('x'.repeat(40)), '旧 arcid 应含 LRR 按 gid 搜到的同 gid 本子（source 标签）');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+test('API：广告图库「误判广告 重新下载」新参数 { gid, sha1s } = 只屏蔽勾选的指纹 + 重下该 gid', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    env.config.data.lrrUrl = `http://127.0.0.1:${mock.port}`;
+    env.config.data.lrrApiKey = 'secret';
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('lib2');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const shaA = 'b'.repeat(40), shaB = 'c'.repeat(40);
+        const dataDir = path.dirname(env.config.file);
+        const nowIso = new Date().toISOString();
+        const lib = new adfilter.AdLibrary(dataDir);
+        lib.data.sha1[shaA] = { hits: 1, lastSeen: nowIso, pages: ['123001:39'], pending: false };
+        lib.data.sha1[shaB] = { hits: 1, lastSeen: nowIso, pages: ['123001:40'], pending: false };
+        lib.save();
+        env.store.add({
+            id: 'lib2a', gid: '123001', title: '[作者A] 测试本子标题', folder: '[作者A] 测试本子标题 [123001]',
+            status: 'completed', pages: [], done: 3, failed: 0, total: 3, adsRemoved: 2,
+            lrrUploaded: { arcid: '2'.repeat(40), at: nowIso },
+            createdAt: nowIso
+        });
+        const res = await fetch(base + '/api/ads/library/redownload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '123001', sha1s: [shaA] })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.gid, '123001');
+        assert.deepStrictEqual(d.blocked, [shaA], '只屏蔽勾选的指纹');
+        assert.strictEqual(d.queued, 1, '应重新入队 1 本');
+        const lib2 = new adfilter.AdLibrary(dataDir);
+        assert.ok(lib2.hasBlockSha1(shaA), '勾选的指纹应写入 blocklist');
+        assert.ok(!lib2.hasBlockSha1(shaB), '未勾选的指纹不应被屏蔽');
+        const fresh = env.store.findByGid('123001')[0];
+        assert.ok(fresh && fresh.status === 'queued', '应有新的排队任务');
+        const olds = fresh.lrrOldArcids || [];
+        assert.ok(olds.includes('2'.repeat(40)), '旧 arcid 应含任务记忆 lrrUploaded.arcid');
+        assert.ok(olds.includes('x'.repeat(40)), '旧 arcid 应含 LRR 按 gid 搜到的同 gid 本子（source 标签）');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+test('API：广告图库 gidGroups = 按 gid 聚合 + 超过保留期的 gid 不显示且删本地归档（AdLibrary 记录保留）', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('lib3');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const dataDir = path.dirname(env.config.file);
+        const nowIso = new Date().toISOString();
+        const oldIso = new Date(Date.now() - 20 * 86400e3).toISOString();
+        const lib = new adfilter.AdLibrary(dataDir);
+        lib.data.sha1['d'.repeat(40)] = { hits: 1, lastSeen: nowIso, pages: ['706414:39'], pending: false };
+        lib.data.sha1['e'.repeat(40)] = { hits: 1, lastSeen: nowIso, pages: ['706414:41'], pending: false };
+        lib.data.sha1['f'.repeat(40)] = { hits: 2, lastSeen: nowIso, pages: ['706415:7', '706416:8'], pending: false };
+        lib.data.sha1['9'.repeat(40)] = { hits: 1, lastSeen: oldIso, pages: ['706417:3'], pending: false };
+        lib.save();
+        // 造归档目录：过期 gid + 未过期 gid
+        const oldDir = adfilter.archiveDir(dataDir, '706417');
+        fs.mkdirSync(oldDir, { recursive: true });
+        fs.writeFileSync(path.join(oldDir, 'ad.png'), 'x');
+        const keepDir = adfilter.archiveDir(dataDir, '706414');
+        fs.mkdirSync(keepDir, { recursive: true });
+        fs.writeFileSync(path.join(keepDir, 'ad.png'), 'x');
+
+        const res = await fetch(base + '/api/ads/library', { headers: { 'X-API-Key': created.raw } });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        const groups = d.gidGroups || [];
+        const gids = groups.map(g => g.gid).sort();
+        assert.deepStrictEqual(gids, ['706414', '706415', '706416'], '过期 gid 不应出现在 gidGroups');
+        const g1 = groups.find(g => g.gid === '706414');
+        assert.strictEqual(g1.sha1s.length, 2, '706414 应聚合 2 个指纹');
+        assert.ok(g1.lastSeen, '每个 gid 应有 lastSeen');
+        // 一个指纹跨两个 gid → 两个 gid 都含该 sha1
+        for (const g of ['706415', '706416']) {
+            const grp = groups.find(x => x.gid === g);
+            assert.deepStrictEqual(grp.sha1s, ['f'.repeat(40)]);
+        }
+        assert.ok(!fs.existsSync(oldDir), '过期 gid 的本地归档目录应被删除');
+        assert.ok(fs.existsSync(keepDir), '未过期 gid 的归档目录应保留');
+        const lib2 = new adfilter.AdLibrary(dataDir);
+        assert.ok(lib2.data.sha1['9'.repeat(40)], 'AdLibrary 指纹记录应保留（只删本地图片）');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+test('API：误判广告重下时 gid 仍被已有任务占用（skipped）→ lrrOldArcids 补到现有任务', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    env.config.data.lrrUrl = `http://127.0.0.1:${mock.port}`;
+    env.config.data.lrrApiKey = 'secret';
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('lib4');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const sha1 = 'a'.repeat(40);
+        const dataDir = path.dirname(env.config.file);
+        const nowIso = new Date().toISOString();
+        const lib = new adfilter.AdLibrary(dataDir);
+        lib.data.sha1[sha1] = { hits: 1, lastSeen: nowIso, pages: ['123001:39'], pending: false };
+        lib.save();
+        // 两条同 gid 的历史记录：API 删掉 dup1 后，dup2 仍占着 gid → enqueue 返回 skipped
+        env.store.add({ id: 'dup1', gid: '123001', title: 'x', folder: 'x [123001]', status: 'completed', pages: [], done: 1, failed: 0, total: 1, createdAt: nowIso });
+        env.store.add({ id: 'dup2', gid: '123001', title: 'x', folder: 'x [123001]', status: 'completed', pages: [], done: 1, failed: 0, total: 1, createdAt: nowIso });
+        const res = await fetch(base + '/api/ads/library/redownload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '123001', sha1s: [sha1] })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.queued, 0, 'gid 仍被占用 → 不重复入队');
+        assert.strictEqual(d.skipped, 1);
+        const t2 = env.store.get('dup2');
+        assert.ok(t2 && (t2.lrrOldArcids || []).includes('x'.repeat(40)), 'skipped 时也应把 LRR 搜到的旧 arcid 补到现有任务');
     } finally {
         server.close();
         await env.queue.stop();
