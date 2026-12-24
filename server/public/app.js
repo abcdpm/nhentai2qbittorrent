@@ -339,7 +339,7 @@
                 const t = state.tasks.find(x => x.id === id) || {};
                 const ok = await showConfirm({
                     title: '回滚并整本重新下载', icon: '🔄', okText: '重新下载',
-                    message: `删除《${esc(t.title || t.gid || id)}》的现有记录与本地压缩包，并重新排队下载（含广告识别）。<br><span class="muted small">适用于识别错误需要彻底重来的情况；该本子会加入白名单</span>`
+                    message: `删除《${esc(t.title || t.gid || id)}》的现有记录与本地压缩包，并重新排队下载（含广告识别）。<br><span class="muted small">适用于识别错误需要彻底重来的情况；该本子会加入白名单；若已上传 LANraragi，重下成功上传后会自动删除旧版本</span>`
                 });
                 if (!ok) return;
                 try {

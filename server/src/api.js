@@ -906,9 +906,13 @@ function createHandler(ctx) {
                         // 整本重新下载：先删任务记录，再重新入队（否则会被「已存在」跳过）
                         const gid = String(task.gid);
                         const title = task.title;
+                        // LRR 旧版清理：重下后的 zip 内容不同 → 上传会得到新 arcid，旧版必须删掉否则同一本两份。
+                        // 把旧 arcid 传给新任务，由 downloader 在「新上传成功后」再删除（删失败不影响任务）。
+                        const oldArcid = (task.lrrUploaded && task.lrrUploaded.arcid) || null;
                         store.remove(task.id);
                         const r = queue.enqueue([{ gid, title }]);
-                        result.redownload = { added: r.added.length, skipped: r.skipped };
+                        if (oldArcid && r.added && r.added[0]) r.added[0].lrrOldArcid = String(oldArcid);
+                        result.redownload = { added: r.added.length, skipped: r.skipped, oldArcid: oldArcid || null };
                         store.persist();
                         sendJson(res, 200, Object.assign({ ok: true }, result));
                         return;
@@ -971,15 +975,18 @@ function createHandler(ctx) {
                         let deleted = null;
                         if (oldArcid) {
                             try {
-                                const dr = await fetch(`${base}/api/archive/${oldArcid}`, {
+                                // 官方端点：DELETE /api/archives/{id}（复数，operationId=deleteArchive）
+                                const dr = await fetch(`${base}/api/archives/${encodeURIComponent(oldArcid)}`, {
                                     method: 'DELETE',
                                     headers,
                                     signal: AbortSignal.timeout(15000)
                                 });
                                 deleted = { arcid: oldArcid, status: dr.status, ok: dr.ok };
-                                if (dr.ok) logger.info(`已删除 LANraragi 错误版本 (arcid: ${oldArcid})`);
+                                if (dr.ok) logger.info(`已删除 LANraragi 旧版本 (arcid: ${oldArcid})`);
+                                else logger.warn(`⚠ 删除 LANraragi 旧版本失败 (arcid: ${oldArcid}, HTTP ${dr.status})`);
                             } catch (e) {
                                 deleted = { arcid: oldArcid, error: e.message };
+                                logger.warn(`⚠ 删除 LANraragi 旧版本异常: ${e.message}`);
                             }
                         }
 

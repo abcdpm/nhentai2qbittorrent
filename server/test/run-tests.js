@@ -36,7 +36,8 @@ function createMockSite(galleries) {
         hits: [],
         pending: [],
         metaHits: [],
-        lrrUploads: []
+        lrrUploads: [],
+        lrrDeletes: []
     };
 
     function planFor(hostSeg, file) {
@@ -75,6 +76,13 @@ function createMockSite(galleries) {
             let bodyBuf = Buffer.alloc(0);
             req.on('data', c => { bodyBuf = Buffer.concat([bodyBuf, c]); });
             req.on('end', () => {
+                // DELETE /api/archives/<arcid>（LRR 官方删除端点，复数；operationId=deleteArchive）
+                if (req.method === 'DELETE' && parts[2] && parts[2] !== 'upload') {
+                    state.lrrDeletes.push({ arcid: parts[2], at: Date.now(), auth: req.headers.authorization || '' });
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ operation: 'delete_archive', id: parts[2], success: 1 }));
+                    return;
+                }
                 if (parts[2] === 'upload') {
                     state.lrrUploads.push({
                         at: Date.now(),
@@ -2306,6 +2314,107 @@ test('API：/api/ads/rollback 的 redownload 动作（删记录 + 重新入队�
     }
 });
 
+
+test('链路：redownload 重下后新上传成功 → 自动删除 LANraragi 旧版本（DELETE /api/archives/<old>）', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    env.config.data.zipAfterVerify = true;
+    env.config.data.lrrUrl = `http://127.0.0.1:${mock.port}`;
+    env.config.data.lrrApiKey = 'secret';
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('chain');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const oldArcid = '1'.repeat(40);   // 旧版（被误删广告的那份）
+        env.store.add({
+            id: 'rd2', gid: '123001', title: '[作者A] 测试本子标题', folder: '[作者A] 测试本子标题 [123001]',
+            status: 'completed', pages: [], done: 3, failed: 0, total: 3, adsRemoved: 2,
+            lrrUploaded: { arcid: oldArcid, at: new Date().toISOString() },
+            createdAt: new Date().toISOString()
+        });
+        // ① redownload：删旧记录 → 重新入队，且旧 arcid 传给新任务
+        const res = await fetch(base + '/api/ads/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ taskId: 'rd2', actions: ['redownload'] })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.redownload.oldArcid, oldArcid, '响应应带旧 arcid');
+        assert.ok(!env.store.get('rd2'), '旧任务记录应被删除');
+        const fresh = env.store.findByGid('123001')[0];
+        assert.strictEqual(fresh.lrrOldArcid, oldArcid, '新任务应携带 lrrOldArcid');
+
+        // ② 新任务跑完 → 重新上传（新 arcid）→ 自动 DELETE 旧 arcid
+        env.queue.start();
+        const task = await waitFor(() => {
+            const t = env.store.get(fresh.id);
+            return t && ['completed', 'completed_with_errors', 'failed'].includes(t.status) ? t : null;
+        }, 20000, '重下任务完成');
+        assert.strictEqual(task.status, 'completed');
+        assert.ok(task.lrrUploaded && task.lrrUploaded.arcid, '重下后应重新上传 LRR');
+        assert.notStrictEqual(task.lrrUploaded.arcid, oldArcid, '新 arcid 应与旧版不同');
+        assert.strictEqual(mock.state.lrrDeletes.length, 1, '应删除 LRR 旧版本 1 次');
+        assert.strictEqual(mock.state.lrrDeletes[0].arcid, oldArcid, '被删的应是旧 arcid');
+        assert.strictEqual(task.lrrOldDeleted, true, '应标记旧版已删除');
+        assert.ok(!task.lrrOldArcid, 'lrrOldArcid 字段应清理');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+test('API：rollback 的 lrrReplace 用复数端点 DELETE /api/archives/<old> 删旧并重传', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    env.config.data.zipAfterVerify = true;
+    env.config.data.lrrUrl = `http://127.0.0.1:${mock.port}`;
+    env.config.data.lrrApiKey = 'secret';
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('chain2');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const folder = '[作者A] 测试本子标题 [123001]';
+        const zipName = folder + '.zip';
+        const dl = env.config.get('downloadDir');
+        fs.mkdirSync(dl, { recursive: true });
+        fs.writeFileSync(path.join(dl, zipName), Buffer.from('PK\x03\x04fake-zip'));
+        const oldArcid = '2'.repeat(40);
+        env.store.add({
+            id: 'lr1', gid: '123001', title: '[作者A] 测试本子标题', folder, status: 'completed',
+            pages: [], done: 3, failed: 0, total: 3, zipFile: zipName,
+            lrrUploaded: { arcid: oldArcid, at: new Date().toISOString() },
+            createdAt: new Date().toISOString()
+        });
+        const res = await fetch(base + '/api/ads/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ taskId: 'lr1', actions: ['lrrReplace'] })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(mock.state.lrrDeletes.length, 1, '应调用 DELETE 删除旧版本（复数端点）');
+        assert.strictEqual(mock.state.lrrDeletes[0].arcid, oldArcid);
+        assert.strictEqual(mock.state.lrrUploads.length, 1, '应重新上传新版本');
+        assert.ok(d.lrr && d.lrr.uploaded, '应返回上传结果');
+    } finally {
+        server.close();
+        mock.close();
+    }
+});
 
 test('广告页归档：压缩删文件夹前归档 _ads，目录已删也能从归档回滚', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-archive-'));
