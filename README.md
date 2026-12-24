@@ -198,6 +198,8 @@ GET/PUT /api/settings                 GET/POST /api/keys     DELETE /api/keys/:i
 
 - **广告图库：新增「全选」按钮（在「误判广告 重新下载」左侧）**——点一下 = 勾选该本子全部缩略图的复选框（随后「误判广告 重新下载」随之显示），**再点一下 = 取消全选**；按钮文案会随勾选状态同步（全勾时显示「取消全选」，手动取消任意一张则回到「全选」）；`server` 版本 5.0.7 → **5.0.8**
 
+- **LANraragi 换版本不再丢「收藏 / 标签 / 分类」——新增元数据继承**（`lrrInheritMeta`，设置 → LANraragi，默认开启）——LRR 的 `delete_archive($id)` 会 `$redis->del($id)` 清空该档全部 tags（含 `favorite:true` 等收藏标记）并把档从所有 Categories 移除，而新上传的档 id = 内容 SHA1（必然不同）不会自动继承；旧版「先删后传」还会在上传失败时两头空。现在两条换版本链路（`redownload` / `误判广告重下` 与 `/api/ads/rollback` 的 `lrrReplace`）都改为：**删旧前** `GET /api/archives/<old>/metadata` + `GET /api/archives/<old>/categories` → **上传新档** → `PUT /api/archives/<new>/metadata`（`tags = 旧 tags ∪ source:nhentai.net/g/<gid>`，同时继承旧 title/summary）→ `PUT /api/categories/<cid>/<new>` 回加原分类（动态搜索分类自动跳过）→ **最后才** `DELETE /api/archives/<old>`（无新档/同 arcid 则保留旧档不删）。健壮性：metadata 404（旧版 LRR 或已删）→ 跳过继承仍照常上传+删旧；旧版没有 `PUT /metadata`（404/405）→ 回退 `PUT /api/archives/<id>/tags?mode=add`；分类回加失败（如 423 locked）→ 只记 `errors[]` 不阻塞；单测新增 4 例（继承全流程时序、404 跳过、回退+423、开关关闭），`npm test` 增至 **92** 例。`server` 版本 5.0.8 → **5.0.9**
+
 ### v5.12.1
 - **修复：元数据重试按钮残留「重试中…」状态**——点击「🔁 重试解析元数据并重新传送给下载服务」后，旧提示框不再一直挂着禁用的"重试中…"按钮；重试结束（无论成败）自动关闭旧提示，结果由新弹窗展示（仍失败时新弹窗内给出可继续点击的重试按钮）
 

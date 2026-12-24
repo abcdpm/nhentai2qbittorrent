@@ -30,6 +30,7 @@ const DEFAULTS = {
     lrrCategory: '',            // 可选：上传到指定分类 ID
     lrrDeleteZipAfterUpload: false, // 上传 LANraragi 成功后自动删除本地 zip 压缩包（仅上传成功后删除；默认关闭）
     lrrUploadIntervalMs: 3000,  // 连续上传 LANraragi 的最小间隔（毫秒）：上传串行执行，避免批量任务快速连传把 LRR 打爆；0=不限速
+    lrrInheritMeta: true,       // 换版本（重下/lrrReplace）时继承旧档元数据（tags 含 favorite、title、所属分类），LRR 删旧不会丢收藏
     // 广告页识别与移除（汉化组末尾的招募/推广页）
     adFilterMode: 'auto',           // off | detect（只标记不删）| auto（自动移到 <本子>/_ads/，可回滚）
     adFilterMinPages: 8,            // 少于该页数不扫描（护栏，避免误伤短篇）

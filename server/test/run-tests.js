@@ -37,7 +37,16 @@ function createMockSite(galleries) {
         pending: [],
         metaHits: [],
         lrrUploads: [],
-        lrrDeletes: []
+        lrrDeletes: [],
+        lrrMeta: {},            // arcid -> { title, tags, summary }（GET /api/archives/<id>/metadata）
+        lrrMetaGets: [],
+        lrrMetaPuts: [],
+        lrrMetaPutFail: null,   // 设为状态码模拟「/metadata PUT 不可用」（旧版 LRR）
+        lrrCats: {},            // arcid -> [{ id, name, search }]（GET /api/archives/<id>/categories）
+        lrrCatGets: [],
+        lrrCatAdds: [],
+        lrrCatAddFail: null,    // 设为状态码模拟「分类加档失败」（如 423 locked）
+        lrrTagAdds: []          // PUT /api/archives/<id>/tags?mode=add（旧版 LRR 回退端点）
     };
 
     function planFor(hostSeg, file) {
@@ -76,6 +85,45 @@ function createMockSite(galleries) {
             let bodyBuf = Buffer.alloc(0);
             req.on('data', c => { bodyBuf = Buffer.concat([bodyBuf, c]); });
             req.on('end', () => {
+                const q = new URL(req.url, 'http://x');
+                // GET/PUT /api/archives/<arcid>/metadata（换版本时的元数据继承）
+                if (parts[3] === 'metadata' && parts[2]) {
+                    const arcid = decodeURIComponent(parts[2]);
+                    if (req.method === 'GET') {
+                        state.lrrMetaGets.push({ arcid, at: Date.now() });
+                        const m = state.lrrMeta[arcid];
+                        if (!m) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'not found' })); return; }
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify(Object.assign({ arcid }, m)));
+                        return;
+                    }
+                    if (req.method === 'PUT') {
+                        const form = new URLSearchParams(bodyBuf.toString('utf8'));
+                        for (const [k, v] of q.searchParams) form.set(k, v);
+                        state.lrrMetaPuts.push({ arcid, title: form.get('title'), tags: form.get('tags'), summary: form.get('summary'), at: Date.now() });
+                        if (state.lrrMetaPutFail) { res.writeHead(state.lrrMetaPutFail); res.end('{}'); return; }
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ operation: 'update_metadata', success: 1 }));
+                        return;
+                    }
+                }
+                // PUT /api/archives/<arcid>/tags?mode=add（旧版 LRR 的 tags 端点，/metadata 不可用时的回退）
+                if (parts[3] === 'tags' && parts[2] && req.method === 'PUT') {
+                    const form = new URLSearchParams(bodyBuf.toString('utf8'));
+                    for (const [k, v] of q.searchParams) form.set(k, v);
+                    state.lrrTagAdds.push({ arcid: decodeURIComponent(parts[2]), mode: q.searchParams.get('mode'), tags: form.get('tags'), at: Date.now() });
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ success: 1 }));
+                    return;
+                }
+                // GET /api/archives/<arcid>/categories
+                if (parts[3] === 'categories' && parts[2] && req.method === 'GET') {
+                    const arcid = decodeURIComponent(parts[2]);
+                    state.lrrCatGets.push({ arcid, at: Date.now() });
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ operation: 'find_arc_categories', success: 1, categories: state.lrrCats[arcid] || [] }));
+                    return;
+                }
                 // DELETE /api/archives/<arcid>（LRR 官方删除端点，复数；operationId=deleteArchive）
                 if (req.method === 'DELETE' && parts[2] && parts[2] !== 'upload') {
                     state.lrrDeletes.push({ arcid: parts[2], at: Date.now(), auth: req.headers.authorization || '' });
@@ -104,6 +152,15 @@ function createMockSite(galleries) {
                     ]));
                 }
             });
+            return;
+        }
+
+        // PUT /api/categories/<catid>/<arcid>（把新档加回旧档所在分类）
+        if (parts[0] === 'api' && parts[1] === 'categories' && req.method === 'PUT' && parts[2] && parts[3]) {
+            state.lrrCatAdds.push({ cat: decodeURIComponent(parts[2]), archive: decodeURIComponent(parts[3]), at: Date.now() });
+            if (state.lrrCatAddFail) { res.writeHead(state.lrrCatAddFail); res.end('{}'); return; }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ operation: 'add_to_category', success: 1 }));
             return;
         }
 
@@ -2335,6 +2392,7 @@ test('链路：redownload 重下后新上传成功 → 自动删除 LANraragi �
     const base = `http://127.0.0.1:${server.address().port}`;
     try {
         const oldArcid = '1'.repeat(40);   // 旧版（被误删广告的那份）
+        mock.state.lrrMeta[oldArcid] = { title: '旧标题', tags: 'favorite:true, artist:q', summary: '' };
         env.store.add({
             id: 'rd2', gid: '123001', title: '[作者A] 测试本子标题', folder: '[作者A] 测试本子标题 [123001]',
             status: 'completed', pages: [], done: 3, failed: 0, total: 3, adsRemoved: 2,
@@ -2367,6 +2425,14 @@ test('链路：redownload 重下后新上传成功 → 自动删除 LANraragi �
         assert.strictEqual(mock.state.lrrDeletes[0].arcid, oldArcid, '被删的应是旧 arcid');
         assert.strictEqual(task.lrrOldDeleted, true, '应标记旧版已删除');
         assert.ok(!task.lrrOldArcid, 'lrrOldArcid 字段应清理');
+        // 元数据继承：新档回写旧 tags（含 favorite:true）+ source，且回写发生在删除旧档之前
+        assert.strictEqual(mock.state.lrrMetaPuts.length, 1, '应把旧档元数据回写到新档');
+        const mp = mock.state.lrrMetaPuts[0];
+        assert.strictEqual(mp.arcid, task.lrrUploaded.arcid, '应回写到新 arcid');
+        assert.ok(mp.tags.includes('favorite:true'), '收藏 tag 应保留');
+        assert.ok(mp.tags.includes('source:nhentai.net/g/123001'), '应补上 source tag');
+        assert.ok(mp.at <= mock.state.lrrDeletes[0].at, '回写必须早于删除旧档');
+        assert.ok(task.lrrMetaInherited && task.lrrMetaInherited.tags.includes('favorite:true'), '任务应记录继承结果');
     } finally {
         server.close();
         await env.queue.stop();
@@ -2416,6 +2482,135 @@ test('API：rollback 的 lrrReplace 用复数端点 DELETE /api/archives/<old> �
     } finally {
         server.close();
         mock.close();
+    }
+});
+
+/** 换版本（lrrReplace）测试脚手架：起 server + 造 zip + 建带 lrrUploaded 的 completed 任务 */
+async function setupLrrReplaceCase(createName) {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    env.config.data.lrrUrl = `http://127.0.0.1:${mock.port}`;
+    env.config.data.lrrApiKey = 'secret';
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create(createName || 'meta');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const folder = '[作者A] 测试本子标题 [123001]';
+    const zipName = folder + '.zip';
+    const dl = env.config.get('downloadDir');
+    fs.mkdirSync(dl, { recursive: true });
+    fs.writeFileSync(path.join(dl, zipName), Buffer.from('PK\x03\x04fake-zip'));
+    const oldArcid = '2'.repeat(40);
+    const newArcid = 'a'.repeat(40);   // mock 上传固定返回
+    env.store.add({
+        id: 'lr1', gid: '123001', title: '[作者A] 测试本子标题', folder, status: 'completed',
+        pages: [], done: 3, failed: 0, total: 3, zipFile: zipName,
+        lrrUploaded: { arcid: oldArcid, at: new Date().toISOString() },
+        createdAt: new Date().toISOString()
+    });
+    const doReplace = async () => {
+        const res = await fetch(base + '/api/ads/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ taskId: 'lr1', actions: ['lrrReplace'] })
+        });
+        return { res, d: await res.json() };
+    };
+    return { mock, env, created, server, base, folder, zipName, oldArcid, newArcid, doReplace };
+}
+
+test('LRR 元数据继承（lrrReplace）：删旧前抓旧档 tags/favorite+分类 → 新档回写（tags 合并）+ 回加分类 → 最后才删旧', async () => {
+    const c = await setupLrrReplaceCase('inherit');
+    try {
+        c.mock.state.lrrMeta[c.oldArcid] = { title: '[作者A] 用户改过的标题', tags: 'favorite:true, artist:someone, source:nhentai.net/g/123001', summary: '旧简介' };
+        c.mock.state.lrrCats[c.oldArcid] = [
+            { id: 'SET_1', name: 'Favorites', search: null },
+            { id: 'SET_2', name: '动态搜索', search: 'artist:x' }
+        ];
+        const { res, d } = await c.doReplace();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.ok(c.mock.state.lrrMetaGets.some(g => g.arcid === c.oldArcid), '应 GET 旧档 metadata');
+        assert.strictEqual(c.mock.state.lrrMetaPuts.length, 1, '应回写 1 次 metadata');
+        const mp = c.mock.state.lrrMetaPuts[0];
+        assert.strictEqual(mp.arcid, c.newArcid, '回写到新 arcid');
+        assert.ok(mp.tags.includes('favorite:true'), '收藏 tag 必须保留');
+        assert.ok(mp.tags.includes('artist:someone'), '旧自定义 tag 应保留');
+        assert.ok(mp.tags.includes('source:nhentai.net/g/123001'), 'source tag 应保留');
+        assert.strictEqual(mp.title, '[作者A] 用户改过的标题', '应继承旧 title');
+        assert.strictEqual(mp.summary, '旧简介', '应继承旧 summary');
+        assert.strictEqual(c.mock.state.lrrCatAdds.length, 1, '只应回加普通分类（动态搜索分类跳过）');
+        assert.deepStrictEqual({ cat: c.mock.state.lrrCatAdds[0].cat, archive: c.mock.state.lrrCatAdds[0].archive }, { cat: 'SET_1', archive: c.newArcid });
+        assert.strictEqual(c.mock.state.lrrDeletes.length, 1, '仍应删除旧档');
+        assert.strictEqual(c.mock.state.lrrDeletes[0].arcid, c.oldArcid);
+        assert.ok(mp.at <= c.mock.state.lrrDeletes[0].at, '回写必须早于删旧');
+        assert.ok(d.lrrMetaInherited && d.lrrMetaInherited.categoriesAdded.includes('SET_1'), '响应应带回继承结果');
+        assert.ok(d.lrrMetaInherited.categoriesSkipped.includes('SET_2'), '动态搜索分类应标为 skipped');
+    } finally {
+        c.server.close();
+        c.mock.close();
+    }
+});
+
+test('LRR 元数据继承健壮性：旧档 metadata 404（无元数据/已删）→ 跳过继承，仍正常上传并删旧', async () => {
+    const c = await setupLrrReplaceCase('meta404');
+    try {
+        // mock.state.lrrMeta 为空 → GET /metadata 404 → fetchLrrArchiveMeta 返回 null
+        const { res, d } = await c.doReplace();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.ok(c.mock.state.lrrMetaGets.some(g => g.arcid === c.oldArcid), '应尝试 GET 旧档 metadata');
+        assert.strictEqual(c.mock.state.lrrMetaPuts.length, 0, '404 → 不应回写 metadata');
+        assert.strictEqual(c.mock.state.lrrCatAdds.length, 0, '404 → 不应尝试回加分类');
+        assert.ok(d.lrr && d.lrr.uploaded && d.lrr.uploaded.arcid, '仍应上传新档');
+        assert.strictEqual(c.mock.state.lrrDeletes.length, 1, '仍应删除旧档');
+        assert.strictEqual(c.mock.state.lrrDeletes[0].arcid, c.oldArcid);
+    } finally {
+        c.server.close();
+        c.mock.close();
+    }
+});
+
+test('LRR 元数据继承健壮性：旧版无 PUT /metadata（404）→ 回退 tags?mode=add；分类 423 只记 errors 不影响主流程', async () => {
+    const c = await setupLrrReplaceCase('metafb');
+    try {
+        c.mock.state.lrrMeta[c.oldArcid] = { title: '', tags: 'favorite:true', summary: '' };
+        c.mock.state.lrrCats[c.oldArcid] = [{ id: 'SET_9', name: 'Favorites', search: null }];
+        c.mock.state.lrrMetaPutFail = 404;   // 旧版 LRR 没有 /metadata PUT
+        c.mock.state.lrrCatAddFail = 423;    // 分类被锁（locked）
+        const { res, d } = await c.doReplace();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(c.mock.state.lrrMetaPuts.length, 1, '先尝试 PUT metadata（收到 404）');
+        assert.strictEqual(c.mock.state.lrrTagAdds.length, 1, '应回退到 PUT /api/archives/<id>/tags');
+        assert.strictEqual(c.mock.state.lrrTagAdds[0].mode, 'add', '回退用 mode=add');
+        assert.ok(c.mock.state.lrrTagAdds[0].tags.includes('favorite:true'), '回退也带上旧 tags（favorite:true）');
+        assert.strictEqual(c.mock.state.lrrCatAdds.length, 1, '分类回加已尝试');
+        assert.ok(d.lrrMetaInherited && Array.isArray(d.lrrMetaInherited.errors)
+            && d.lrrMetaInherited.errors.some(e => e.includes('423')), '分类 423 应记入 errors');
+        assert.strictEqual(c.mock.state.lrrDeletes.length, 1, '失败不阻塞：仍删旧档');
+    } finally {
+        c.server.close();
+        c.mock.close();
+    }
+});
+
+test('配置开关 lrrInheritMeta=false → 不抓取/不回写元数据，但仍上传新档并删旧', async () => {
+    const c = await setupLrrReplaceCase('noinherit');
+    try {
+        c.env.config.data.lrrInheritMeta = false;
+        c.mock.state.lrrMeta[c.oldArcid] = { title: '旧', tags: 'favorite:true', summary: '' };
+        const { res, d } = await c.doReplace();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(c.mock.state.lrrMetaGets.length, 0, '关闭开关后不应 GET 旧档元数据');
+        assert.strictEqual(c.mock.state.lrrMetaPuts.length, 0, '关闭开关后不应回写 metadata');
+        assert.strictEqual(c.mock.state.lrrCatAdds.length, 0, '关闭开关后不应回加分类');
+        assert.strictEqual(c.mock.state.lrrDeletes.length, 1, '仍应删除旧档');
+    } finally {
+        c.server.close();
+        c.mock.close();
     }
 });
 

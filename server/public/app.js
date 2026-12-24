@@ -780,6 +780,7 @@
             $('#set-zipAfterVerify').checked = !!s.zipAfterVerify;
             $('#set-keepFolderAfterZip').checked = !!s.keepFolderAfterZip;
             $('#set-lrrDeleteZipAfterUpload').checked = !!s.lrrDeleteZipAfterUpload;
+            $('#set-lrrInheritMeta').checked = s.lrrInheritMeta !== false;
             $('#set-preferCoverHost').checked = !!s.preferCoverHost;
             $('#set-cdnBaseUrls').value = (s.cdnBaseUrls || []).join('\n');
             $('#sharp-status').textContent = d.sharpAvailable
@@ -805,6 +806,7 @@
         patch.zipAfterVerify = $('#set-zipAfterVerify').checked;
         patch.keepFolderAfterZip = $('#set-keepFolderAfterZip').checked;
         patch.lrrDeleteZipAfterUpload = $('#set-lrrDeleteZipAfterUpload').checked;
+        patch.lrrInheritMeta = $('#set-lrrInheritMeta').checked;
         patch.preferCoverHost = $('#set-preferCoverHost').checked;
         patch.cdnBaseUrls = $('#set-cdnBaseUrls').value.split('\n').map(v => v.trim()).filter(Boolean);
 

@@ -199,6 +199,7 @@
                         <label class="field"><span>分类 ID（可选）</span><input type="text" id="set-lrrCategory" placeholder="可选"></label>
                         <label class="field"><span>上传间隔（毫秒，串行执行；0=不限速）</span><input type="number" id="set-lrrUploadIntervalMs" min="0" step="500" placeholder="3000"></label>
                         <label class="field check span2"><input type="checkbox" id="set-lrrDeleteZipAfterUpload"><span>上传成功后自动删除本地 zip 压缩包（LANraragi 已接管内容；仅上传成功后删除，默认关闭）</span></label>
+                        <label class="field check span2"><input type="checkbox" id="set-lrrInheritMeta"><span>换版本时继承旧档元数据（重下 / 误判广告重下 / LRR 重传 —— 保留旧档 tags（含收藏）、标题、所属分类，默认开启）</span></label>
                         <div class="field span2">
                             <span>连接测试</span>
                             <div class="inline-row">

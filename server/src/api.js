@@ -14,7 +14,7 @@ const adfilter = require('./adfilter');
 const visuals = require('./visuals');
 const { AdsJobManager, extractImagesFromZip } = require('./adsjobs');
 const { fetchGalleryMeta, verifyApiKey } = require('./nhentai');
-const { uploadToLanraragi } = require('./downloader');
+const { uploadToLanraragi, fetchLrrArchiveMeta, restoreLrrArchiveMeta } = require('./downloader');
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = {
     '.html': 'text/html; charset=utf-8',
@@ -1082,8 +1082,32 @@ function createHandler(ctx) {
                         if (apiKey) headers['Authorization'] = 'Bearer ' + Buffer.from(apiKey, 'utf8').toString('base64');
 
                         const oldArcid = task.lrrUploaded && task.lrrUploaded.arcid;
+                        const inheritOn = config.get('lrrInheritMeta') !== false;
+                        // ① 删旧档前先抓旧档元数据（tags 含 favorite、所属分类）→ 新档上传后回写，收藏/分类不丢
+                        const oldMeta = (oldArcid && inheritOn)
+                            ? await fetchLrrArchiveMeta(base, headers, oldArcid, logger)
+                            : null;
+
+                        // ② 先用现有 zip 上传新档（上传在前：上传失败时旧档仍完整、不删）
+                        const zipPath = path.join(config.get('downloadDir'), task.zipFile || `${task.folder}.zip`);
+                        let uploaded = null;
+                        if (fs.existsSync(zipPath)) {
+                            const r = await uploadToLanraragi(zipPath, task, config, logger);
+                            uploaded = { arcid: (r && (r.arcid || r.id)) || null };
+                            task.lrrUploaded = { arcid: uploaded.arcid, at: nowIso() };
+                        }
+
+                        // ③ 元数据继承到新档（tags = 旧 ∪ source、title/summary、回加分类；尽力而为，失败不影响主流程）
+                        if (uploaded && uploaded.arcid && oldMeta && uploaded.arcid !== oldArcid) {
+                            const inh = await restoreLrrArchiveMeta(base, headers, uploaded.arcid, [oldMeta],
+                                `source:nhentai.net/g/${task.gid}`, logger);
+                            result.lrrMetaInherited = inh;
+                            task.lrrMetaInherited = { tags: inh.tags, title: inh.title, categoriesAdded: inh.categoriesAdded, errors: inh.errors };
+                        }
+
+                        // ④ 新档已就绪后才删旧档（继承已完成；无新档 / 同 arcid 则保留旧档不删）
                         let deleted = null;
-                        if (oldArcid) {
+                        if (oldArcid && uploaded && uploaded.arcid && uploaded.arcid !== oldArcid) {
                             try {
                                 // 官方端点：DELETE /api/archives/{id}（复数，operationId=deleteArchive）
                                 const dr = await fetch(`${base}/api/archives/${encodeURIComponent(oldArcid)}`, {
@@ -1098,14 +1122,8 @@ function createHandler(ctx) {
                                 deleted = { arcid: oldArcid, error: e.message };
                                 logger.warn(`⚠ 删除 LANraragi 旧版本异常: ${e.message}`);
                             }
-                        }
-
-                        const zipPath = path.join(config.get('downloadDir'), task.zipFile || `${task.folder}.zip`);
-                        let uploaded = null;
-                        if (fs.existsSync(zipPath)) {
-                            const r = await uploadToLanraragi(zipPath, task, config, logger);
-                            uploaded = { arcid: (r && (r.arcid || r.id)) || null };
-                            task.lrrUploaded = { arcid: uploaded.arcid, at: nowIso() };
+                        } else if (oldArcid) {
+                            logger.warn(`⚠ 未上传新档（zip 不存在或上传失败）→ 保留 LANraragi 旧版本 (arcid: ${oldArcid}) 不删`);
                         }
                         result.lrr = { deleted, uploaded };
                     }

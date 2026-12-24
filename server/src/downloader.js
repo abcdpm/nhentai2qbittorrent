@@ -197,6 +197,129 @@ async function doUploadToLanraragi(base, zipPath, task, cfg, logger) {
     return json || {};
 }
 
+/**************************************************************************
+ * LANraragi 元数据继承：换版本（重下 / 误判广告重下 / lrrReplace）时不丢收藏与分类
+ *
+ * LRR 的 delete_archive($id) 会 $redis->del($id) —— 该档全部 tags（含 favorite:true 这类收藏标记）
+ * 以及它与 Categories 的关联都会被清掉；而新上传的档 id = 内容 SHA1（必然不同）不会自动继承。
+ * 所以：删旧档前先 GET 旧档 metadata + categories，新档上传成功后回写（tags = 旧 ∪ 新）、
+ * 把新档加回旧档所在分类，最后才 DELETE 旧档。
+ * 全部"尽力而为"：任一请求失败只记 errors[] / 日志，绝不影响上传与删除主流程。
+ **************************************************************************/
+const LRR_META_TIMEOUT_MS = 8000;
+
+/** 逗号分隔 tags → 去重数组 */
+function parseLrrTags(s) {
+    const out = [];
+    for (const part of String(s || '').split(',')) {
+        const t = part.trim();
+        if (t && !out.includes(t)) out.push(t);
+    }
+    return out;
+}
+
+/** 读取 LRR 旧档元数据（title/tags/summary + 所属分类）；失败/旧版无此端点 → null（不抛） */
+async function fetchLrrArchiveMeta(base, headers, arcid, logger) {
+    if (!base || !arcid) return null;
+    const root = String(base).replace(/\/+$/, '');
+    const id = encodeURIComponent(String(arcid));
+    const getJson = async (u) => {
+        try {
+            const r = await fetch(u, { headers, signal: AbortSignal.timeout(LRR_META_TIMEOUT_MS) });
+            if (!r.ok) return null;
+            return await r.json();
+        } catch (e) { return null; }
+    };
+    const meta = await getJson(`${root}/api/archives/${id}/metadata`);
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+    const catsRaw = await getJson(`${root}/api/archives/${id}/categories`);
+    const categories = (catsRaw && Array.isArray(catsRaw.categories) ? catsRaw.categories : [])
+        .filter(c => c && c.id)
+        .map(c => ({ id: String(c.id), name: String(c.name || ''), search: c.search || null }));
+    const tagsStr = typeof meta.tags === 'string' ? meta.tags : (Array.isArray(meta.tags) ? meta.tags.join(',') : '');
+    if (logger) {
+        logger.info(`[lrr] 已抓取旧档元数据 (arcid: ${String(arcid).slice(0, 10)}…)：tags ${parseLrrTags(tagsStr).length} 个、分类 ${categories.length} 个`);
+    }
+    return {
+        arcid: String(arcid),
+        title: typeof meta.title === 'string' ? meta.title : '',
+        tags: tagsStr,
+        summary: typeof meta.summary === 'string' ? meta.summary : '',
+        categories
+    };
+}
+
+/** 把旧档元数据回写到新档（tags 合并 + title/summary + 回加分类）；返回执行摘要，不抛错 */
+async function restoreLrrArchiveMeta(base, headers, newArcid, oldMetas, extraTags, logger) {
+    const root = String(base || '').replace(/\/+$/, '');
+    const id = encodeURIComponent(String(newArcid || ''));
+    const res = { ok: false, tags: '', title: '', categoriesAdded: [], categoriesSkipped: [], errors: [] };
+    if (!root || !newArcid) return res;
+    const metas = (Array.isArray(oldMetas) ? oldMetas : [oldMetas]).filter(Boolean);
+    if (!metas.length) return res;
+
+    // 合并（一般只有 1 个旧档）：tags 并集 + 第一个非空 title/summary + 分类并集
+    const tagList = [];
+    let title = '';
+    let summary = '';
+    const cats = new Map();
+    for (const m of metas) {
+        for (const t of parseLrrTags(m.tags)) if (!tagList.includes(t)) tagList.push(t);
+        if (!title && m.title) title = m.title;
+        if (!summary && m.summary) summary = m.summary;
+        for (const c of (m.categories || [])) if (c && c.id && !cats.has(c.id)) cats.set(c.id, c);
+    }
+    for (const t of parseLrrTags(extraTags)) if (!tagList.includes(t)) tagList.push(t);
+    res.tags = tagList.join(',');
+    res.title = title;
+
+    // ① 回写 metadata（PUT /api/archives/{id}/metadata 是覆盖式 → 必须传合并后的 tags）
+    if (res.tags || title || summary) {
+        const sendMeta = async (url, form) => fetch(url, {
+            method: 'PUT',
+            headers: Object.assign({}, headers, { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }),
+            body: form.toString(),
+            signal: AbortSignal.timeout(LRR_META_TIMEOUT_MS)
+        });
+        try {
+            const form = new URLSearchParams();
+            if (title) form.set('title', title);
+            if (res.tags) form.set('tags', res.tags);
+            if (summary) form.set('summary', summary);
+            const r = await sendMeta(`${root}/api/archives/${id}/metadata`, form);
+            if (r.ok) res.ok = true;
+            else if ((r.status === 404 || r.status === 405) && res.tags) {
+                // 旧版 LRR 没有 /metadata PUT → 退回旧端点 PUT /api/archives/{id}/tags?mode=add
+                const r2 = await sendMeta(`${root}/api/archives/${id}/tags?mode=add`, new URLSearchParams({ tags: res.tags }));
+                if (r2.ok) res.ok = true;
+                else res.errors.push(`tags(add) HTTP ${r2.status}`);
+            } else {
+                res.errors.push(`metadata HTTP ${r.status}`);
+            }
+        } catch (e) { res.errors.push(`metadata ${e.message}`); }
+    }
+
+    // ② 回加分类（动态搜索分类 search≠"" 不接受手工加档 → 跳过）
+    for (const c of cats.values()) {
+        if (c.search) { res.categoriesSkipped.push(c.id); continue; }
+        try {
+            const r = await fetch(`${root}/api/categories/${encodeURIComponent(c.id)}/${id}`, {
+                method: 'PUT', headers, signal: AbortSignal.timeout(LRR_META_TIMEOUT_MS)
+            });
+            if (r.ok) res.categoriesAdded.push(c.id);
+            else res.errors.push(`category ${c.id} HTTP ${r.status}`);
+        } catch (e) { res.errors.push(`category ${c.id} ${e.message}`); }
+    }
+
+    if (logger) {
+        logger.info(`[lrr] 元数据继承 → ${String(newArcid).slice(0, 10)}…：tags ${tagList.length} 个${title ? ' + title' : ''}`
+            + `，分类回加 ${res.categoriesAdded.length} 个`
+            + `${res.categoriesSkipped.length ? `（跳过动态分类 ${res.categoriesSkipped.length}）` : ''}`
+            + `${res.errors.length ? `，失败 ${res.errors.length} 项: ${res.errors.join('; ')}` : ''}`);
+    }
+    return res;
+}
+
 /**
  * 删除文件夹（SMB/FUSE 占用场景下重试 3 次），返回是否成功
  */
@@ -592,21 +715,38 @@ class Downloader {
                     // 联动 LANraragi：压缩成功后自动上传（失败不影响任务本身）
                     if (String(cfg.get('lrrUrl') || '').trim()) {
                         try {
+                            // 换版本场景（lrrOldArcid/lrrOldArcids）：上传前先抓旧档元数据（tags 含 favorite、所属分类）→
+                            // 新档上传后回写 + 回加分类 → 最后才删旧档（LRR 删档会清空 tags/分类关联，不继承就丢了）
+                            const oldList = [];
+                            if (task.lrrOldArcid) oldList.push(String(task.lrrOldArcid));
+                            if (Array.isArray(task.lrrOldArcids)) for (const a of task.lrrOldArcids) if (a) oldList.push(String(a));
+                            const lrrBase = String(cfg.get('lrrUrl') || '').trim().replace(/\/+$/, '');
+                            const lrrHeaders = {};
+                            const lrrKey = String(cfg.get('lrrApiKey') || '').trim();
+                            if (lrrKey) lrrHeaders['Authorization'] = 'Bearer ' + Buffer.from(lrrKey, 'utf8').toString('base64');
+                            const inheritOn = cfg.get('lrrInheritMeta') !== false;
+                            const oldMetas = [];
+                            if (inheritOn && oldList.length) {
+                                for (const oldA of [...new Set(oldList)]) {
+                                    const m = await fetchLrrArchiveMeta(lrrBase, lrrHeaders, oldA, this.logger);
+                                    if (m) oldMetas.push(m);
+                                }
+                            }
+
                             const lrr = await uploadToLanraragi(zipPath, task, cfg, this.logger);
                             task.lrrUploaded = { arcid: (lrr && (lrr.arcid || lrr.id)) || null, at: nowIso() };
-                            // 「重下 / 误判广告重下」场景：新上传成功且拿到新 arcid 后，删除 LRR 里被替换的旧版本，
-                            // 避免同一本在 LANraragi 出现两份。旧 arcid 来源：lrrOldArcid（单）或 lrrOldArcids（数组）。
                             {
-                                const oldList = [];
-                                if (task.lrrOldArcid) oldList.push(String(task.lrrOldArcid));
-                                if (Array.isArray(task.lrrOldArcids)) for (const a of task.lrrOldArcids) if (a) oldList.push(String(a));
                                 const newArcid = task.lrrUploaded.arcid ? String(task.lrrUploaded.arcid) : null;
                                 const targets = [...new Set(oldList)].filter(a => a && a !== newArcid);
+                                // 元数据继承（旧档还在；失败只记 errors[]，不阻塞主流程）
+                                if (newArcid && inheritOn && oldMetas.length) {
+                                    const inh = await restoreLrrArchiveMeta(lrrBase, lrrHeaders, newArcid, oldMetas,
+                                        `source:nhentai.net/g/${task.gid}`, this.logger);
+                                    task.lrrMetaInherited = { tags: inh.tags, title: inh.title, categoriesAdded: inh.categoriesAdded, errors: inh.errors };
+                                }
+                                // 「重下 / 误判广告重下」场景：新上传成功且拿到新 arcid 后，删除 LRR 里被替换的旧版本，
+                                // 避免同一本在 LANraragi 出现两份。
                                 if (newArcid && targets.length) {
-                                    const lrrBase = String(cfg.get('lrrUrl') || '').trim().replace(/\/+$/, '');
-                                    const lrrHeaders = {};
-                                    const lrrKey = String(cfg.get('lrrApiKey') || '').trim();
-                                    if (lrrKey) lrrHeaders['Authorization'] = 'Bearer ' + Buffer.from(lrrKey, 'utf8').toString('base64');
                                     let failedCnt = 0;
                                     for (const oldA of targets) {
                                         try {
@@ -656,6 +796,6 @@ class Downloader {
     }
 }
 
-module.exports = { Downloader, WebpConverter, sniffMagic, extOfFile, magicBlob, MAGIC, uploadToLanraragi, withLrrThrottle, lrrUploadIntervalMs };
+module.exports = { Downloader, WebpConverter, sniffMagic, extOfFile, magicBlob, MAGIC, uploadToLanraragi, fetchLrrArchiveMeta, restoreLrrArchiveMeta, withLrrThrottle, lrrUploadIntervalMs };
 
 
