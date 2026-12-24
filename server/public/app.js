@@ -558,7 +558,7 @@
         thumbs.forEach(img => adsThumbObserver.observe(img));
     }
 
-    /** gid 卡片：一个本子 + 它关联的全部指纹缩略图（横向滑动槽，不换行、固定行高） */
+    /** gid 卡片：一个本子 + 它关联的全部指纹缩略图（横向滑动槽，不换行、固定行高）；卡片占一整行 */
     function renderGidCard(grp) {
         const sha1s = (grp.sha1s || []);
         const thumbs = sha1s.map(sha1 => `
@@ -572,15 +572,15 @@
             <div class="ads-item gid-card" data-gid="${esc(grp.gid)}">
                 <div class="gid-head">
                     <a class="gid-link" href="https://nhentai.net/g/${esc(grp.gid)}/" target="_blank" rel="noopener">本子 <b>${esc(grp.gid)}</b> ↗</a>
-                    <span class="muted small">${esc(fmtLocalTime(grp.lastSeen))}</span>
+                    <div class="gid-head-right">
+                        <span class="muted small">${esc(fmtLocalTime(grp.lastSeen))}</span>
+                        <button class="btn small ghost gid-redl" type="button" data-redl-gid="${esc(grp.gid)}">误判广告 重新下载</button>
+                    </div>
                 </div>
                 <div class="gid-thumbs-wrap">
                     <button class="gid-scroll left" type="button" aria-label="向左滚动" hidden>‹</button>
                     <div class="gid-thumbs">${thumbs}</div>
                     <button class="gid-scroll right" type="button" aria-label="向右滚动" hidden>›</button>
-                </div>
-                <div class="ads-actions gid-actions">
-                    <button class="btn small ghost" type="button" data-redl-gid="${esc(grp.gid)}">误判广告 重新下载</button>
                 </div>
             </div>`;
     }
