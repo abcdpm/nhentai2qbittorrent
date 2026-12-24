@@ -1,0 +1,20 @@
+{
+  "VsCodeTaskButtons.showCounter": true,
+  "VsCodeTaskButtons.tasks": [
+    {
+      "label": "$(rocket) Build & Push",
+      "task": "build-push",
+      "tooltip": "patch +1 构建并推送 :<版本> 与 :latest，成功后回写 .env"
+    },
+    {
+      "label": "$(package) Build Only",
+      "task": "build-only",
+      "tooltip": "只构建不推送，.env 不变"
+    },
+    {
+      "label": "$(beaker) Dry Run",
+      "task": "build-dry-run",
+      "tooltip": "只打印将执行的 docker 命令"
+    }
+  ]
+}

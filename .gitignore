@@ -2,7 +2,14 @@ Untitled-3.txt
 /Tools
 server/data/
 server/downloads/
+/data/
+/downloads/
 node_modules/
 lanraragi-plugin/nHentaiCustom.pm
 nginx.yaml
 temp
+
+# ---- 发布凭据（仅允许提交示例文件）----
+.env
+.env.*
+!.env.example

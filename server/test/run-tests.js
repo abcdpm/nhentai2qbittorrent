@@ -3265,6 +3265,36 @@ test('API：GET 访问 POST-only 接口返回 405（避免"接口不存在"误�
     }
 });
 
+test('API：/api/health 公开可访问（Docker HEALTHCHECK 探活用），其它 /api/* 仍需鉴权', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    keys.create('health');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        // 不带任何 API Key / 会话（Docker HEALTHCHECK、compose healthcheck 均为无凭证探活）
+        const res = await fetch(base + '/api/health');
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.ok, true, '应返回 ok:true');
+        assert.strictEqual(d.status, 'ok');
+        assert.strictEqual(typeof d.version, 'string', '应返回 version');
+        assert.ok(Number.isFinite(d.uptimeSec), '应返回 uptimeSec');
+        // 其它 /api/* 仍需鉴权
+        const guarded = await fetch(base + '/api/tasks');
+        assert.strictEqual(guarded.status, 401, '其它 /api/* 仍需鉴权');
+    } finally {
+        server.close();
+        mock.close();
+    }
+});
+
 test('API：/api/ads/capabilities 公开可访问（部署排障用）并声明能力', async () => {
     const mock = await createMockSite(GALLERY_1);
     const env = makeEnv(mock);

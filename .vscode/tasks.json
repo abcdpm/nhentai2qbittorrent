@@ -1,0 +1,37 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "build-push",
+      "detail": "patch +1 构建并推送 :<版本> 与 :latest（成功后回写 .env）",
+      "type": "shell",
+      "command": "./build-and-push.sh",
+      "options": { "cwd": "${workspaceFolder}" },
+      "windows": { "command": ".\\build-and-push.bat" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "build-only",
+      "detail": "只构建不推送（不回写 .env）",
+      "type": "shell",
+      "command": "./build-and-push.sh",
+      "args": ["--no-push"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "windows": { "command": ".\\build-and-push.bat", "args": ["--no-push"] },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "build-dry-run",
+      "detail": "只打印将要执行的 docker 命令（不构建/不推送/不回写）",
+      "type": "shell",
+      "command": "./build-and-push.sh",
+      "args": ["--dry-run"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "windows": { "command": ".\\build-and-push.bat", "args": ["--dry-run"] },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    }
+  ]
+}

@@ -323,6 +323,12 @@ function createHandler(ctx) {
             return;
         }
 
+        // ---- 健康检查（公开，无需鉴权；Docker HEALTHCHECK / compose healthcheck 用）----
+        if (pathname === '/api/health' && method === 'GET') {
+            sendJson(res, 200, { ok: true, status: 'ok', version: VERSION, uptimeSec: Math.round(process.uptime()) });
+            return;
+        }
+
         // ---- 广告功能能力探测（公开，无需鉴权）----
         // 用途：部署排障 —— 浏览器直接访问即可判断"服务端进程是否真的更新过"（404=旧进程/旧镜像）
         if (pathname === '/api/ads/capabilities' && method === 'GET') {
