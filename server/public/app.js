@@ -574,6 +574,7 @@
                     <a class="gid-link" href="https://nhentai.net/g/${esc(grp.gid)}/" target="_blank" rel="noopener">本子 <b>${esc(grp.gid)}</b> ↗</a>
                     <div class="gid-head-right">
                         <span class="muted small">${esc(fmtLocalTime(grp.lastSeen))}</span>
+                        <button class="btn small ghost gid-pickall" type="button" data-pickall-gid="${esc(grp.gid)}" title="全选 / 再点取消全选本子的全部缩略图">全选</button>
                         <button class="btn small ghost gid-redl" type="button" data-redl-gid="${esc(grp.gid)}">误判广告 重新下载</button>
                     </div>
                 </div>
@@ -1218,7 +1219,19 @@
                 openAdZoom(thumbEl.querySelector('img.ads-thumb'));
                 return;
             }
-            // ③ 误判广告 → 屏蔽勾选的指纹 + 重新下载该本子（新上传成功后删 LRR 旧版）
+            // ③ 全选 / 取消全选：切换当前本子全部缩略图的勾选（再点一下 → 取消全选）
+            const pickAllBtn = e.target.closest('button[data-pickall-gid]');
+            if (pickAllBtn) {
+                const card = pickAllBtn.closest('.gid-card');
+                const boxes = card ? Array.from(card.querySelectorAll('.ads-pick input')) : [];
+                if (!boxes.length) return;
+                const allChecked = boxes.every(b => b.checked);
+                boxes.forEach(b => { b.checked = !allChecked; });
+                card.classList.toggle('has-pick', !allChecked);   // 全选后「误判广告 重新下载」按钮随之显示
+                pickAllBtn.textContent = allChecked ? '全选' : '取消全选';
+                return;
+            }
+            // ④ 误判广告 → 屏蔽勾选的指纹 + 重新下载该本子（新上传成功后删 LRR 旧版）
             const redlBtn = e.target.closest('button[data-redl-gid]');
             if (!redlBtn) return;
             const card = redlBtn.closest('.gid-card');
@@ -1252,7 +1265,13 @@
                     const cb = e.target.closest('.ads-pick input[type=checkbox]');
                     if (!cb) return;
                     const card = cb.closest('.gid-card');
-                    if (card) card.classList.toggle('has-pick', !!card.querySelector('.ads-pick input:checked'));
+                    if (!card) return;
+                    const boxes = Array.from(card.querySelectorAll('.ads-pick input'));
+                    const picked = boxes.filter(b => b.checked).length;
+                    card.classList.toggle('has-pick', picked > 0);
+                    // 全选按钮文案随勾选状态同步（全部勾上 → 显示「取消全选」）
+                    const pa = card.querySelector('button[data-pickall-gid]');
+                    if (pa) pa.textContent = (picked > 0 && picked === boxes.length) ? '取消全选' : '全选';
                 });
                 // scroll 事件不冒泡：用捕获阶段监听滑动槽滚动
                 adsLibGridEl.addEventListener('scroll', () => syncGidScrollArrows(), true);
