@@ -598,6 +598,30 @@
         });
     }
 
+    /** 点击缩略图放大查看（轻量 lightbox：点任意处 / Esc 关闭） */
+    function openAdZoom(img) {
+        if (!img) return;
+        const show = (src) => {
+            const mask = document.createElement('div');
+            mask.className = 'ad-zoom';
+            mask.innerHTML = '<button class="ad-zoom-close" type="button" aria-label="关闭">✕</button><img alt="">';
+            mask.querySelector('img').src = src;
+            const onKey = (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); close(); } };
+            const close = () => {
+                if (mask.parentNode) mask.parentNode.removeChild(mask);
+                document.removeEventListener('keydown', onKey, true);
+                document.body.classList.remove('ad-zoom-open');
+            };
+            mask.addEventListener('click', close);
+            document.addEventListener('keydown', onKey, true);
+            document.body.appendChild(mask);
+            document.body.classList.add('ad-zoom-open');
+        };
+        if (img.src && img.src.startsWith('blob:')) { show(img.src); return; }
+        // 尚未加载（懒加载未触发 / 正在加载）→ 先补载再放大
+        loadAdsThumb(img).then(() => { if (img.src && img.src.startsWith('blob:')) show(img.src); });
+    }
+
     /** 页码按钮序列：≤7 页全显；否则 1 … [cur-1, cur, cur+1] … N */
     function pageNumbers(cur, total) {
         if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
@@ -1188,7 +1212,13 @@
                 }
                 return;
             }
-            // ② 误判广告 → 屏蔽勾选的指纹 + 重新下载该本子（新上传成功后删 LRR 旧版）
+            // ② 点击缩略图 → 放大查看（点勾选框区域不触发）
+            const thumbEl = e.target.closest('.gid-thumb');
+            if (thumbEl && !e.target.closest('.ads-pick')) {
+                openAdZoom(thumbEl.querySelector('img.ads-thumb'));
+                return;
+            }
+            // ③ 误判广告 → 屏蔽勾选的指纹 + 重新下载该本子（新上传成功后删 LRR 旧版）
             const redlBtn = e.target.closest('button[data-redl-gid]');
             if (!redlBtn) return;
             const card = redlBtn.closest('.gid-card');
