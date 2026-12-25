@@ -600,6 +600,33 @@ function archiveDir(dataDir, gid) {
     return path.join(dataDir, 'ads', 'archive', String(gid == null ? '' : gid).replace(/[^\w.-]/g, '_') || 'unknown');
 }
 
+/** 「误判广告」持久化日志（供后续调整/优化广告识别算法）：data/ads/misjudge.jsonl（JSON Lines，追加写） */
+function misjudgeLogFile(dataDir) {
+    return path.join(dataDir, 'ads', 'misjudge.jsonl');
+}
+
+/** 追加一条「误判广告」记录（尽力而为：写入失败不影响主流程），返回是否成功 */
+function appendMisjudgeLog(dataDir, rec) {
+    try {
+        fs.mkdirSync(path.join(dataDir, 'ads'), { recursive: true });
+        fs.appendFileSync(misjudgeLogFile(dataDir), JSON.stringify(rec) + '\n', 'utf8');
+        return true;
+    } catch (e) { return false; }
+}
+
+/** 读取最近 limit 条「误判广告」记录（新→旧）；文件不存在/坏行自动忽略 */
+function readMisjudgeLog(dataDir, limit = 200) {
+    const n = Math.max(1, Math.min(2000, Number(limit) || 200));
+    let txt = '';
+    try { txt = fs.readFileSync(misjudgeLogFile(dataDir), 'utf8'); } catch (e) { return []; }
+    const lines = txt.split('\n').filter(Boolean);
+    const out = [];
+    for (let i = lines.length - 1; i >= 0 && out.length < n; i--) {
+        try { out.push(JSON.parse(lines[i])); } catch (e) { /* 跳过坏行 */ }
+    }
+    return out;
+}
+
 function archiveAds(dir, gid, dataDir) {
     const src = path.join(dir, ADS_DIR);
     let files = [];
@@ -845,6 +872,9 @@ module.exports = {
     moveToAds,
     restoreFromAds,
     archiveDir,
+    misjudgeLogFile,
+    appendMisjudgeLog,
+    readMisjudgeLog,
     archiveAds,
     restoreFromArchive,
     buildOpts,

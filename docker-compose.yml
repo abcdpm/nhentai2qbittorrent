@@ -20,7 +20,7 @@ services:
     environment:
       TZ: Asia/Shanghai
       # 镜像默认 1000:1000 + UMASK=002
-      # Unraid / NAS 生产：改为 PUID=99、PGID=100（与 qBittorrent / SMB 对齐）
+      # NAS 生产：可改为 PUID=99、PGID=100（与 qBittorrent / SMB 对齐）
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
       UMASK: "002"
@@ -34,9 +34,9 @@ services:
       # 仓库通用示例（相对路径：与本地开发共用 server/data、server/downloads）
       - ./server/data:/app/data
       - ./server/downloads:/app/downloads
-      # Unraid 生产部署（绝对路径，注释切换）
-      # - /mnt/user/Docker/nh-download-server/data:/app/data
-      # - /mnt/user/Media/nhentai/downloads:/app/downloads
+      # NAS 生产部署（绝对路径示例，按需切换）
+      # - /path/to/data:/app/data
+      # - /path/to/downloads:/app/downloads
 
     security_opt:
       - no-new-privileges:true
@@ -63,10 +63,6 @@ services:
       start_period: 15s
 
     mem_limit: 512m
-
-    labels:
-      "net.unraid.docker.icon": "https://raw.githubusercontent.com/abcdpm/nhentai2qbittorrent/main/docs/images/icon.png"
-      "net.unraid.docker.webui": "http://[IP]:[PORT:10092]/"
 
     networks:
       - appnet

@@ -397,12 +397,9 @@ input[type="file"]::file-selector-button:hover {
 .gid-head .muted { white-space: nowrap; }
 /* 右侧：日期 + 「误判广告 重新下载」同一行（未勾选时按钮占位隐藏 → 行高不抖动） */
 .gid-head-right { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
-.gid-head .btn.gid-redl {
-    white-space: nowrap; visibility: hidden;
-    /* 覆盖 .btn 的 transition: all —— visibility 不参与过渡，勾选后按钮立即可见 */
-    transition: border-color .18s ease, background .18s ease, transform .18s ease, filter .18s ease;
-}
-.gid-card.has-pick .gid-head .btn.gid-redl { visibility: visible; }
+/* 未勾选时按钮不占位（display:none）→「日期 + 全选」紧贴最右侧；勾选后按钮出现在最后 */
+.gid-head .btn.gid-redl { display: none; white-space: nowrap; }
+.gid-card.has-pick .gid-head .btn.gid-redl { display: inline-flex; }
 .gid-thumbs-wrap { position: relative; }
 /* 滑动槽：单行不换行；固定高 123px（117 图 + 6 细滚动条）→ 卡片行高恒定 */
 .gid-thumbs {
@@ -456,4 +453,22 @@ input[type="file"]::file-selector-button:hover {
     display: inline-flex; align-items: center; justify-content: center;
 }
 .ad-zoom-close:hover { background: var(--panel-2); }
+/* lightbox 左右切换（上一张 / 下一张）+ 序号计数 */
+.ad-zoom-nav {
+    position: absolute; top: 50%; transform: translateY(-50%);
+    width: 44px; height: 64px; border-radius: 12px; border: 1px solid var(--border);
+    background: rgba(27, 30, 39, .9); color: var(--text); cursor: pointer;
+    font-size: 26px; line-height: 1; z-index: 1;
+    display: inline-flex; align-items: center; justify-content: center;
+}
+.ad-zoom-nav.prev { left: 14px; }
+.ad-zoom-nav.next { right: 14px; }
+.ad-zoom-nav[hidden] { display: none; }
+.ad-zoom-nav:hover { background: var(--panel-2); }
+.ad-zoom-count {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; color: var(--text);
+    background: rgba(27, 30, 39, .85); border: 1px solid var(--border);
+}
+.ad-zoom-count[hidden] { display: none; }
 body.ad-zoom-open { overflow: hidden; }

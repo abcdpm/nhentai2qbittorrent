@@ -23,7 +23,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ "$PUID" = "0" ]; then
-  echo "[entrypoint] ERROR: 禁止以 root (PUID=0) 运行，请设置 PUID>=1（如 1000 或 Unraid 的 99）" >&2
+  echo "[entrypoint] ERROR: 禁止以 root (PUID=0) 运行，请设置 PUID>=1（如 1000 或 NAS 的 99）" >&2
   exit 1
 fi
 

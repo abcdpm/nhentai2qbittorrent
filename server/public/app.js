@@ -512,7 +512,7 @@
     }
 
     /* ---------- 广告图库：分页 + 缩略图懒加载 ---------- */
-    const adsLibState = { page: 1, pageSize: 12, gidGroups: [], canFetch: false, hintLock: false, missing: 0 };
+    const adsLibState = { page: 1, pageSize: 3, gidGroups: [], canFetch: false, hintLock: false, missing: 0 };
     let adsThumbObserver = null;
 
     /** 翻页/重渲染前释放旧 blob URL，避免图片内存越攒越多 */
@@ -599,28 +599,60 @@
         });
     }
 
-    /** 点击缩略图放大查看（轻量 lightbox：点任意处 / Esc 关闭） */
+    /** 点击缩略图放大查看（轻量 lightbox：点任意处 / Esc 关闭；同本子内 ←/→ 或按钮切换上一张/下一张） */
     function openAdZoom(img) {
         if (!img) return;
-        const show = (src) => {
-            const mask = document.createElement('div');
-            mask.className = 'ad-zoom';
-            mask.innerHTML = '<button class="ad-zoom-close" type="button" aria-label="关闭">✕</button><img alt="">';
-            mask.querySelector('img').src = src;
-            const onKey = (ev) => { if (ev.key === 'Escape') { ev.stopPropagation(); close(); } };
-            const close = () => {
-                if (mask.parentNode) mask.parentNode.removeChild(mask);
-                document.removeEventListener('keydown', onKey, true);
-                document.body.classList.remove('ad-zoom-open');
-            };
-            mask.addEventListener('click', close);
-            document.addEventListener('keydown', onKey, true);
-            document.body.appendChild(mask);
-            document.body.classList.add('ad-zoom-open');
+        const group = img.closest('.gid-thumbs');
+        const imgs = group ? Array.from(group.querySelectorAll('img.ads-thumb')) : [img];
+        let idx = Math.max(0, imgs.indexOf(img));
+
+        const mask = document.createElement('div');
+        mask.className = 'ad-zoom';
+        mask.innerHTML = ''
+            + '<button class="ad-zoom-close" type="button" aria-label="关闭">✕</button>'
+            + '<button class="ad-zoom-nav prev" type="button" aria-label="上一张">‹</button>'
+            + '<button class="ad-zoom-nav next" type="button" aria-label="下一张">›</button>'
+            + '<img alt="">'
+            + '<div class="ad-zoom-count"></div>';
+        const big = mask.querySelector('img');
+        const prevBtn = mask.querySelector('.ad-zoom-nav.prev');
+        const nextBtn = mask.querySelector('.ad-zoom-nav.next');
+        const counter = mask.querySelector('.ad-zoom-count');
+        const multi = imgs.length > 1;
+        prevBtn.hidden = !multi;
+        nextBtn.hidden = !multi;
+        counter.hidden = !multi;
+
+        const sync = () => {
+            const cur = imgs[idx];
+            if (multi) counter.textContent = `${idx + 1} / ${imgs.length}`;
+            if (!cur) return;
+            if (cur.src && cur.src.startsWith('blob:')) { big.src = cur.src; return; }
+            // 尚未加载（懒加载未触发 / 正在加载）→ 先补载再放大
+            loadAdsThumb(cur).then(() => { if (cur.src && cur.src.startsWith('blob:')) big.src = cur.src; });
         };
-        if (img.src && img.src.startsWith('blob:')) { show(img.src); return; }
-        // 尚未加载（懒加载未触发 / 正在加载）→ 先补载再放大
-        loadAdsThumb(img).then(() => { if (img.src && img.src.startsWith('blob:')) show(img.src); });
+        const step = (d) => {
+            if (!imgs.length) return;
+            idx = (idx + d + imgs.length) % imgs.length;
+            sync();
+        };
+        const onKey = (ev) => {
+            if (ev.key === 'Escape') { ev.stopPropagation(); close(); }
+            else if (ev.key === 'ArrowLeft') { ev.preventDefault(); step(-1); }
+            else if (ev.key === 'ArrowRight') { ev.preventDefault(); step(1); }
+        };
+        const close = () => {
+            if (mask.parentNode) mask.parentNode.removeChild(mask);
+            document.removeEventListener('keydown', onKey, true);
+            document.body.classList.remove('ad-zoom-open');
+        };
+        prevBtn.addEventListener('click', (e) => { e.stopPropagation(); step(-1); });
+        nextBtn.addEventListener('click', (e) => { e.stopPropagation(); step(1); });
+        mask.addEventListener('click', close);
+        document.addEventListener('keydown', onKey, true);
+        document.body.appendChild(mask);
+        document.body.classList.add('ad-zoom-open');
+        sync();
     }
 
     /** 页码按钮序列：≤7 页全显；否则 1 … [cur-1, cur, cur+1] … N */
@@ -1078,6 +1110,23 @@
         });
         $('#btn-ads-jobs-refresh').addEventListener('click', loadAdsJobs);
         $('#btn-ads-lib-refresh').addEventListener('click', () => loadAdsLibrary());
+
+        // 广告图库：手动清空记录（清列表；指纹不清空，仍参与识别判定）
+        const btnAdsClear = $('#btn-ads-clear');
+        if (btnAdsClear) {
+            btnAdsClear.addEventListener('click', async () => {
+                const ok = await showConfirm({
+                    title: '清空广告图库记录', icon: '🧹', okText: '清空记录',
+                    message: '清空广告图库的<b>命中记录</b>（列表会变空）。<br><span class="muted small">指纹本身<b>不会清空</b>（仍参与后续广告识别判定 / 屏蔽名单）；本地已备份的预览图按保留期自动回收。</span>'
+                });
+                if (!ok) return;
+                try {
+                    const r = await api('/api/ads/library/clear', { method: 'POST' });
+                    toast(`已清空记录（${r.cleared || 0} 个指纹的命中记录）`, 'ok');
+                    loadAdsLibrary();
+                } catch (err) { toast('清空失败：' + esc(err.message), 'err'); }
+            });
+        }
 
         // 广告图库分页：委托到 section（兼容旧版 HTML 里还没有 #ads-lib-pager 容器的情况）
         const adsLibSection = $('#view-ads-library');

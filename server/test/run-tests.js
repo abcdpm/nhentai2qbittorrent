@@ -2815,6 +2815,118 @@ test('API：误判广告重下时 gid 仍被已有任务占用（skipped）→ l
     }
 });
 
+test('API：误判广告写入持久化日志 data/ads/misjudge.jsonl（gid + 指纹上下文）+ GET /api/ads/library/misjudge-log 可读', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    env.config.data.lrrUrl = `http://127.0.0.1:${mock.port}`;
+    env.config.data.lrrApiKey = 'secret';
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('mjlog');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const shaA = 'b'.repeat(40);
+        const dataDir = path.dirname(env.config.file);
+        const nowIso = new Date().toISOString();
+        const lib = new adfilter.AdLibrary(dataDir);
+        lib.data.sha1[shaA] = { hits: 2, firstGid: '123001', lastSeen: nowIso, pages: ['123001:39', '123001:40'], pending: false };
+        lib.save();
+        const res = await fetch(base + '/api/ads/library/redownload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': created.raw },
+            body: JSON.stringify({ gid: '123001', sha1s: [shaA] })
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.misjudgeLogged, true, '响应应标记已写误判日志');
+        const logFile = path.join(dataDir, 'ads', 'misjudge.jsonl');
+        assert.ok(fs.existsSync(logFile), '应生成 data/ads/misjudge.jsonl（持久化）');
+        const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(x => JSON.parse(x));
+        assert.strictEqual(lines.length, 1, '应写入 1 条记录');
+        const rec = lines[0];
+        assert.strictEqual(rec.gid, '123001', '记录应含本子 gid');
+        assert.strictEqual(rec.via, 'redownload');
+        assert.ok(rec.at, '应含时间戳');
+        assert.deepStrictEqual(rec.sha1s, [shaA], '记录应含被屏蔽指纹');
+        assert.strictEqual(rec.items.length, 1);
+        assert.strictEqual(rec.items[0].sha1, shaA);
+        assert.strictEqual(rec.items[0].hits, 2, '应记录命中次数（供算法调优）');
+        assert.ok(rec.items[0].pages.includes('123001:39'), '应记录命中页码上下文');
+
+        const r2 = await fetch(base + '/api/ads/library/misjudge-log', { headers: { 'X-API-Key': created.raw } });
+        const d2 = await r2.json();
+        assert.strictEqual(r2.status, 200, JSON.stringify(d2));
+        assert.strictEqual(d2.count, 1, '读数应返回 1 条');
+        assert.strictEqual(d2.items[0].gid, '123001');
+        const noAuth = await fetch(base + '/api/ads/library/misjudge-log');
+        assert.strictEqual(noAuth.status, 401, '未鉴权应 401');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
+test('API：广告图库「清空记录」= 清空命中记录（gidGroups 空）+ 指纹保留（仍参与判定）；GET 返回 405', async () => {
+    const mock = await createMockSite(GALLERY_1);
+    const env = makeEnv(mock);
+    const keys = new KeyStore(env.tmp, env.logger);
+    const created = keys.create('clear');
+    const handler = createHandler({
+        config: env.config, store: env.store, keys, queue: env.queue,
+        logger: env.logger, downloader: env.downloader
+    });
+    const server = http.createServer((req, res) => handler(req, res).catch(() => { res.writeHead(500); res.end(); }));
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const sha1 = 'd'.repeat(40);
+        const dataDir = path.dirname(env.config.file);
+        const nowIso = new Date().toISOString();
+        const lib = new adfilter.AdLibrary(dataDir);
+        lib.data.sha1[sha1] = { hits: 3, firstGid: '706414', lastSeen: nowIso, pages: ['706414:39'], pending: false };
+        lib.save();
+
+        const before = await (await fetch(base + '/api/ads/library', { headers: { 'X-API-Key': created.raw } })).json();
+        assert.strictEqual(before.gidGroups.length, 1, '清空前应有 1 个 gid 卡片');
+
+        const res = await fetch(base + '/api/ads/library/clear', {
+            method: 'POST', headers: { 'X-API-Key': created.raw }
+        });
+        const d = await res.json();
+        assert.strictEqual(res.status, 200, JSON.stringify(d));
+        assert.strictEqual(d.cleared, 1, '应清 1 个指纹的命中记录');
+
+        const lib2 = new adfilter.AdLibrary(dataDir);
+        assert.ok(lib2.data.sha1[sha1], '指纹本身不应被删除（仍保留在指纹库）');
+        assert.strictEqual(lib2.data.sha1[sha1].pages.length, 0, '命中记录 pages 应清空');
+        assert.strictEqual(lib2.data.sha1[sha1].lastSeen, null, 'lastSeen 应清空');
+        assert.strictEqual(lib2.data.sha1[sha1].hits, 3, 'hits（历史计数）保留');
+        assert.strictEqual(lib2.hasSha1(sha1), true, '指纹仍参与广告识别判定');
+
+        const after = await (await fetch(base + '/api/ads/library', { headers: { 'X-API-Key': created.raw } })).json();
+        assert.strictEqual(after.gidGroups.length, 0, '清空后 gidGroups 应为空（图库列表清空）');
+        assert.strictEqual(after.items.length, 1, '指纹条目仍在 items 中（指纹不清空）');
+
+        // 幂等：再清一次 cleared=0
+        const again = await (await fetch(base + '/api/ads/library/clear', { method: 'POST', headers: { 'X-API-Key': created.raw } })).json();
+        assert.strictEqual(again.cleared, 0, '重复清空应 cleared=0（幂等）');
+
+        // 方法校验：GET 返回 405（POST-only）
+        const g = await fetch(base + '/api/ads/library/clear', { headers: { 'X-API-Key': created.raw } });
+        assert.strictEqual(g.status, 405, 'GET 访问 POST-only 接口应 405');
+    } finally {
+        server.close();
+        await env.queue.stop();
+        mock.close();
+    }
+});
+
 test('广告页归档：压缩删文件夹前归档 _ads，目录已删也能从归档回滚', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ads-archive-'));
     try {

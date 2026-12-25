@@ -21,6 +21,11 @@
 | TP-014 | REQ-006 规范落地 | 安全/环境 | `.env` 不入库/不入镜像；Dockerfile 过 dockerfile-check + hadolint；compose 无 version/无 :latest | 全部通过（见 tests/test-report.md） | scripts/run-tests.sh L1/L5 | 通过 |
 | TP-015 | REQ-006 规范落地 | 安全 | `build-and-push.sh --dry-run` 不改 `.env`（sha256 比对） | 前后 sha256 一致 | 手工 + scripts/run-tests.sh | 通过 |
 
+| TP-016 | REQ-007 误判广告日志 | 正向 | redownload 时追加 `data/ads/misjudge.jsonl`（gid / sha1s / items 上下文）；`GET /api/ads/library/misjudge-log` 可读；未鉴权 401 | 记录内容与字段完整，可读回 | server/test/run-tests.js | 通过 |
+| TP-017 | REQ-008 清空记录 | 正向/异常 | `POST /api/ads/library/clear` → pages/lastSeen 清空、gidGroups 清空、**指纹保留**（hasSha1 仍 true）；幂等 cleared=0；GET→405 | 指纹仍在 items，仅命中记录被清 | server/test/run-tests.js | 通过 |
+| TP-018 | REQ-009 图库 UI | 正向 | 每页 3 卡（1080p 无页面滚动）；日期+全选靠右；未勾选时「误判广告 重新下载」不占位；清空按钮在「补全预览图（重抓）」左侧 | 布局与按钮位置符合（Playwright 验证） | Playwright 手工 | 通过 |
+| TP-019 | REQ-010 lightbox 切换 | 正向 | 放大后上一张/下一张（按钮 + ←/→ 键）、`N / M` 序号、首尾循环；单图不显示按钮 | 切换后 src 变化、序号正确（Playwright 验证） | Playwright 手工 | 通过 |
+
 ## 覆盖维度自检
 - [x] 正向路径
 - [x] 参数 / 边界（空值、极大值、非法类型）

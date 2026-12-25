@@ -623,6 +623,28 @@ function createHandler(ctx) {
                 sendJson(res, 200, { ok: true, library: lib.summary(), whitelistGids: lib.data.whitelistGids });
                 return;
             }
+            // ---- 广告图库：手动清空记录（图库列表清空；**指纹本身不清空**，仍参与后续识别判定）----
+            if (pathname === '/api/ads/library/clear' && method === 'POST') {
+                const lib = new adfilter.AdLibrary(path.dirname(config.file));
+                let cleared = 0;
+                for (const rec of Object.values(lib.data.sha1 || {})) {
+                    if (!rec || typeof rec !== 'object') continue;
+                    if ((Array.isArray(rec.pages) && rec.pages.length) || rec.lastSeen) cleared++;
+                    rec.pages = [];          // 清掉「命中记录」（gid:page）→ gidGroups / 图库列表随之清空
+                    rec.lastSeen = null;
+                }
+                lib.save();
+                logger.info(`广告图库：已手动清空记录（${cleared} 个指纹的命中记录已清；指纹保留）`);
+                sendJson(res, 200, { ok: true, cleared, library: lib.summary() });
+                return;
+            }
+            // ---- 广告图库：「误判广告」持久化日志（data/ads/misjudge.jsonl）读取，供算法调优 ----
+            if (pathname === '/api/ads/library/misjudge-log' && method === 'GET') {
+                const limit = query && query.limit ? Number(query.limit) : 200;
+                const items = adfilter.readMisjudgeLog(path.dirname(config.file), limit);
+                sendJson(res, 200, { ok: true, count: items.length, items });
+                return;
+            }
             // ---- 广告图库：误判广告 → 屏蔽勾选的指纹 + 重新下载该本子（新上传后删 LRR 旧版）----
             // 新参数：{ gid, sha1s: [...] }（勾选视图，只屏蔽勾选的指纹）
             // 兼容旧参数：{ sha1 }（= 屏蔽该指纹 + 重下它命中的第一个 gid）
@@ -653,6 +675,28 @@ function createHandler(ctx) {
                 }
                 if (!blocked.length) { sendJson(res, 400, { ok: false, error: '勾选的指纹都不在图库中' }); return; }
                 lib.save();
+
+                // 记录「误判广告」持久化日志（data/ads/misjudge.jsonl）：供后续调整 / 优化广告识别算法
+                // 每条含本子 gid + 被屏蔽指纹的上下文（pages / hits / pending / firstGid / lastSeen）
+                const misjudgeRec = {
+                    at: nowIso(),
+                    gid,
+                    via: 'redownload',
+                    sha1s: blocked.slice(),
+                    items: blocked.map((s) => {
+                        const rec = (lib.data.sha1 || {})[s] || {};
+                        return {
+                            sha1: s,
+                            hits: rec.hits || 0,
+                            pending: !!rec.pending,
+                            firstGid: rec.firstGid || null,
+                            lastSeen: rec.lastSeen || null,
+                            pages: (rec.pages || []).slice(-50)
+                        };
+                    })
+                };
+                const misjudgeLogged = adfilter.appendMisjudgeLog(path.dirname(config.file), misjudgeRec);
+                if (misjudgeLogged) logger.info(`[ads] 误判广告已写入日志 data/ads/misjudge.jsonl（gid=${gid}，${blocked.length} 张指纹）`);
 
                 // ② 远端旧版收集：任务记忆里的 lrrUploaded.arcid + LANraragi 里按 source 标签搜到的同 gid 本子
                 const lrrUrl = String(config.get('lrrUrl') || '').trim().replace(/\/+$/, '');
@@ -693,7 +737,7 @@ function createHandler(ctx) {
                 if (targetTask && olds.size) targetTask.lrrOldArcids = [...olds];
                 store.persist();
                 logger.info(`[ads] 误判广告重新下载：gid=${gid} 屏蔽 ${blocked.length} 张指纹 → ${queued ? '重新入队' : '已在队列（补 lrrOldArcids）'}`);
-                sendJson(res, 200, { ok: true, gid, blocked, queued, skipped: queued ? 0 : 1, oldArcids: [...olds] });
+                sendJson(res, 200, { ok: true, gid, blocked, queued, skipped: queued ? 0 : 1, oldArcids: [...olds], misjudgeLogged });
                 return;
             }
             // ---- 广告图库预览图：新增不含 "ads" 的短路径（避免被 uBlock 等广告拦截器按 URL 关键词拦截）----
@@ -1327,6 +1371,7 @@ function createHandler(ctx) {
                 '/api/ads/rescan',
                 '/api/ads/fetch-previews',
                 '/api/ads/library/whitelist',
+                '/api/ads/library/clear',
                 '/api/ads/library/redownload'
             ];
             if (POST_ONLY_PATHS.includes(pathname) && method !== 'POST') {
